@@ -10,7 +10,9 @@ dependencies = [
     "pandas>=3.0",
     "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
+    "requests>=2.34.2",
     "sqlalchemy>=2.0",
+    "streamlit>=1.68.0",
 ]
 
 [dependency-groups]
