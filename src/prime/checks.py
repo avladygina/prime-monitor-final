@@ -256,3 +256,37 @@ def check_cancellation_reconciliation(
         0,
         f"Всего отмен: {total}, по каналам: {by_channel}",
     )]
+
+
+def run_quality_checks(
+    activity: pd.DataFrame,
+    quality_stats: pd.DataFrame,
+    subscriptions: pd.DataFrame,
+    cancellations: pd.DataFrame,
+    target: date,
+    history_days: int = 28,
+) -> list[QualityCheck]:
+
+    results = check_source_activity(
+        activity,
+        target,
+        history_days=history_days,
+    )
+
+    results.extend(
+        check_data_integrity(
+            activity,
+            quality_stats,
+            target,
+        )
+    )
+
+    results.extend(
+        check_cancellation_reconciliation(
+            subscriptions,
+            cancellations,
+            target,
+        )
+    )
+
+    return results
