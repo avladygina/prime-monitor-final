@@ -1,0 +1,214 @@
+"""Загрузка данных из учебной базы ПРАЙМ."""
+
+import logging
+from datetime import date
+
+import pandas as pd
+from sqlalchemy import Engine, text
+
+from prime.config import Settings
+
+
+log = logging.getLogger(__name__)
+
+
+def load_daily_payments(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Загрузить дневные показатели платежей за период [start, end)."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        SELECT
+            CAST(paid_at AS date) AS day,
+            COUNT(*) AS payment_attempts,
+            COUNT(*) FILTER (
+                WHERE status = 'success'
+            ) AS successful_payments,
+            COUNT(*) FILTER (
+                WHERE status = 'failed'
+            ) AS failed_payments,
+            COUNT(*) FILTER (
+                WHERE status = 'refunded'
+            ) AS refunded_payments,
+            SUM(amount) FILTER (
+                WHERE status = 'success'
+            ) AS revenue
+        FROM {schema}.payments
+        WHERE paid_at >= :start
+          AND paid_at < :end
+        GROUP BY CAST(paid_at AS date)
+        ORDER BY day
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        result = pd.read_sql_query(
+            query,
+            conn,
+            params={"start": start, "end": end},
+            coerce_float=False,
+        )
+
+    log.info(
+        "Загружены агрегаты платежей за период [%s, %s): %s дней",
+        start,
+        end,
+        len(result),
+    )
+
+    return result
+
+
+def load_daily_subscriptions(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Загрузить дневные показатели подписок за период [start, end)."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        WITH calendar AS (
+            SELECT CAST(d AS date) AS day
+            FROM generate_series(
+                CAST(:start AS date),
+                CAST(:end AS date) - 1,
+                interval '1 day'
+            ) AS d
+        ),
+        initial AS (
+            SELECT COUNT(*) AS active_count
+            FROM {schema}.subscriptions
+            WHERE started_at < :start
+              AND (ended_at IS NULL OR ended_at >= :start)
+        ),
+        started AS (
+            SELECT
+                CAST(started_at AS date) AS day,
+                COUNT(*) AS new_subscriptions
+            FROM {schema}.subscriptions
+            WHERE started_at >= :start
+              AND started_at < :end
+            GROUP BY CAST(started_at AS date)
+        ),
+        ended AS (
+            SELECT
+                CAST(ended_at AS date) AS day,
+                COUNT(*) AS cancelled_subscriptions
+            FROM {schema}.subscriptions
+            WHERE ended_at >= :start
+              AND ended_at < :end
+            GROUP BY CAST(ended_at AS date)
+        ),
+        daily AS (
+            SELECT
+                c.day,
+                COALESCE(s.new_subscriptions, 0)
+                    AS new_subscriptions,
+                COALESCE(e.cancelled_subscriptions, 0)
+                    AS cancelled_subscriptions
+            FROM calendar c
+            LEFT JOIN started s ON c.day = s.day
+            LEFT JOIN ended e ON c.day = e.day
+        )
+        SELECT
+            day,
+            CAST(
+                (SELECT active_count FROM initial)
+                + SUM(
+                    new_subscriptions - cancelled_subscriptions
+                ) OVER (ORDER BY day)
+                AS bigint
+            ) AS active_subscriptions,
+            new_subscriptions,
+            cancelled_subscriptions
+        FROM daily
+        ORDER BY day
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        result = pd.read_sql_query(
+            query,
+            conn,
+            params={"start": start, "end": end},
+        )
+
+    log.info(
+        "Загружены агрегаты подписок за период [%s, %s): %s дней",
+        start,
+        end,
+        len(result),
+    )
+
+    return result
+
+
+def load_daily_cancellations_by_channel(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Загрузить количество завершённых подписок по дням и каналам."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        SELECT
+            CAST(s.ended_at AS date) AS day,
+            COALESCE(
+                NULLIF(TRIM(c.acquisition_channel), ''),
+                'без канала'
+            ) AS acquisition_channel,
+            COUNT(*) AS cancelled_subscriptions
+        FROM {schema}.subscriptions AS s
+        LEFT JOIN {schema}.clients AS c
+            ON s.owner_client_id = c.client_id
+        WHERE s.ended_at >= :start
+          AND s.ended_at < :end
+        GROUP BY 1, 2
+        ORDER BY day, acquisition_channel
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        result = pd.read_sql_query(
+            query,
+            conn,
+            params={"start": start, "end": end},
+        )
+
+    log.info(
+        "Загружены отмены по каналам за период [%s, %s): %s строк",
+        start,
+        end,
+        len(result),
+    )
+
+    return result
