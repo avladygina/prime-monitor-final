@@ -2,6 +2,9 @@
 """Получение внешних данных для мониторинга ПРАЙМ."""
 
 import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 import xml.etree.ElementTree as ET
 import time
 import requests
@@ -138,3 +141,80 @@ def fetch_cbr_rate(request_date: date) -> CbrRate | None:
     )
 
     return None
+
+
+def init_cbr_cache(db_path: Path) -> None:
+    """Создать таблицу для хранения курсов USD."""
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cbr_rates (
+                    request_date TEXT PRIMARY KEY,
+                    rate_date TEXT NOT NULL,
+                    rate TEXT NOT NULL
+                )
+            """)
+
+
+def get_cbr_rate(
+    db_path: Path,
+    request_date: date,
+) -> CbrRate | None:
+    """Получить курс из SQLite или через API Банка России."""
+
+    init_cbr_cache(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        saved = conn.execute(
+            """
+            SELECT rate_date, rate
+            FROM cbr_rates
+            WHERE request_date = ?
+            """,
+            (request_date.isoformat(),),
+        ).fetchone()
+
+    if saved is not None:
+        log.info(
+            "Использован сохранённый курс USD на %s",
+            request_date,
+        )
+
+        return CbrRate(
+            request_date=request_date,
+            rate_date=date.fromisoformat(saved[0]),
+            rate=Decimal(saved[1]),
+        )
+
+    result = fetch_cbr_rate(request_date)
+
+    if result is None:
+        return None
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO cbr_rates
+                    (request_date, rate_date, rate)
+                VALUES (?, ?, ?)
+                ON CONFLICT(request_date) DO UPDATE SET
+                    rate_date = excluded.rate_date,
+                    rate = excluded.rate
+                """,
+                (
+                    result.request_date.isoformat(),
+                    result.rate_date.isoformat(),
+                    str(result.rate),
+                ),
+            )
+
+    log.info(
+        "Курс USD на %s сохранён в SQLite",
+        request_date,
+    )
+
+    return result
