@@ -212,3 +212,69 @@ def load_daily_cancellations_by_channel(
     )
 
     return result
+
+
+def load_daily_source_activity(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Загрузить дневную статистику поступления данных."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    preparer = engine.dialect.identifier_preparer
+    schema = preparer.quote_schema(settings.db_schema)
+
+    sources = {
+        "payments": "paid_at",
+        "transactions": "occurred_at",
+        "service_usage": "started_at",
+        "support_tickets": "created_at",
+    }
+
+    results = []
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        for table, timestamp_column in sources.items():
+            table_sql = preparer.quote(table)
+            column_sql = preparer.quote(timestamp_column)
+
+            query = text(f"""
+                SELECT
+                    CAST({column_sql} AS date) AS day,
+                    COUNT(*) AS row_count,
+                    COUNT(DISTINCT EXTRACT(
+                        HOUR FROM {column_sql}
+                    )) AS observed_hours,
+                    MIN({column_sql}) AS first_event,
+                    MAX({column_sql}) AS last_event
+                FROM {schema}.{table_sql}
+                WHERE {column_sql} >= :start
+                  AND {column_sql} < :end
+                GROUP BY 1
+                ORDER BY day
+            """)
+
+            result = pd.read_sql_query(
+                query,
+                conn,
+                params={"start": start, "end": end},
+            )
+
+            result["source"] = table
+            results.append(result)
+
+            log.info(
+                "Источник %s, период [%s, %s): %s записей",
+                table,
+                start,
+                end,
+                result["row_count"].sum(),
+            )
+
+    return pd.concat(results, ignore_index=True)
