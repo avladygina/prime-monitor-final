@@ -40,9 +40,17 @@ def load_daily_payments(
             COUNT(*) FILTER (
                 WHERE status = 'refunded'
             ) AS refunded_payments,
-            SUM(amount) FILTER (
-                WHERE status = 'success'
-            ) AS revenue
+            CASE
+                WHEN COUNT(*) FILTER (
+                    WHERE status = 'success'
+                ) = 0 THEN 0
+                WHEN COUNT(*) FILTER (
+                    WHERE status = 'success' AND amount IS NULL
+                ) > 0 THEN NULL
+                ELSE SUM(amount) FILTER (
+                    WHERE status = 'success'
+                )
+            END AS revenue
         FROM {schema}.payments
         WHERE paid_at >= :start
           AND paid_at < :end
