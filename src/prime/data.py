@@ -383,3 +383,41 @@ def load_daily_quality_stats(
     )
 
     return result
+
+
+def load_and_save_data(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> None:
+    """Загрузить данные из PostgreSQL и сохранить в SQLite."""
+
+    from prime.store import save_daily_data
+
+    log.info("Начата загрузка данных за [%s, %s)", start, end)
+
+    payments = load_daily_payments(engine, settings, start, end)
+    subscriptions = load_daily_subscriptions(engine, settings, start, end)
+    cancellations = load_daily_cancellations_by_channel(
+        engine, settings, start, end
+    )
+    source_activity = load_daily_source_activity(
+        engine, settings, start, end
+    )
+    quality_stats = load_daily_quality_stats(
+        engine, settings, start, end
+    )
+
+    save_daily_data(
+        settings.sqlite_path,
+        start,
+        end,
+        payments,
+        subscriptions,
+        cancellations,
+        source_activity,
+        quality_stats,
+    )
+
+    log.info("Загрузка данных успешно завершена")
