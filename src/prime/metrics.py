@@ -18,9 +18,10 @@ METRICS = (
     "active_subscriptions",
     "new_subscriptions",
     "cancelled_subscriptions",
+    "refunded_payments",
 )
 PAYMENT_COLUMNS = (
-    "payment_attempts", "successful_payments", "failed_payments", "revenue"
+    "payment_attempts", "successful_payments", "failed_payments", "revenue", "refunded_payments"
 )
 SUBSCRIPTION_COLUMNS = (
     "active_subscriptions", "new_subscriptions", "cancelled_subscriptions"
@@ -55,44 +56,32 @@ def _quality_by_day(quality_results: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-def _status(day: date, metric: str, quality: pd.DataFrame) -> str:
-    """Перевести результаты внешних проверок в статус конкретной метрики.
-    Политика блокировок предварительная; при изменении checks.py её согласуют.
-    """
-    payment = metric in METRICS[:4]
-    source = "payments" if payment else "subscriptions"
-    checks = quality[(quality["day"] == day) & (quality["source"] == source)]
-    if checks.empty:
-        return "partial"  # Нет свидетельства пройденных проверок.
+PAYMENT_CHECKS = ("data_presence", "data_volume", "hour_coverage")
+REQUIRED_CHECKS = {
+    "revenue": (*PAYMENT_CHECKS, "nonpositive_payments", "duplicate_success_payments"),
+    "successful_payments": (*PAYMENT_CHECKS, "duplicate_success_payments"),
+    "avg_payment": (*PAYMENT_CHECKS, "nonpositive_payments", "duplicate_success_payments"),
+    "failed_payment_rate": (*PAYMENT_CHECKS, "duplicate_success_payments"),
+    "refunded_payments": PAYMENT_CHECKS,
+    "active_subscriptions": ("data_presence",),
+    "new_subscriptions": ("data_presence",),
+    "cancelled_subscriptions": ("data_presence", "cancellation_reconciliation"),
+}
 
-    presence = checks[checks["check_name"] == "data_presence"]
+
+def _status(day: date, metric: str, quality: pd.DataFrame) -> str:
+    """Оценить только необходимые для метрики проверки (политика предварительная)."""
+    source = "subscriptions" if metric in SUBSCRIPTION_COLUMNS else "payments"
+    checks = quality[quality["day"] == day]
+    presence = checks[(checks["source"] == source) & (checks["check_name"] == "data_presence")]
     if (presence["status"] == "warning").any():
         return "unavailable"
-
-    for check in checks.itertuples(index=False):
-        if check.status == "not_checked":
-            return "partial"
-        if check.status != "warning":
-            continue
-        if check.check_name in ("data_volume", "hour_coverage") and payment:
-            return "partial"
-        if check.check_name == "nonpositive_payments" and metric in (
-            "revenue", "avg_payment"
-        ):
-            return "partial"
-        if check.check_name == "duplicate_success_payments" and metric in (
-            "revenue", "successful_payments", "avg_payment"
-        ):
-            return "partial"
-        if check.check_name == "cancellation_reconciliation" and metric == "cancelled_subscriptions":
-            return "partial"
-    # Сверка отмен может находиться в отдельном источнике 'cancellations'.
-    if metric == "cancelled_subscriptions":
-        reconciliation = quality[
-            (quality["day"] == day)
-            & (quality["check_name"] == "cancellation_reconciliation")
+    for name in REQUIRED_CHECKS[metric]:
+        sources = (source, "cancellations") if name == "cancellation_reconciliation" else (source,)
+        statuses = checks.loc[
+            checks["source"].isin(sources) & (checks["check_name"] == name), "status"
         ]
-        if (reconciliation["status"] != "ok").any():
+        if statuses.empty or not (statuses == "ok").all():
             return "partial"
     return "ok"
 
@@ -107,15 +96,20 @@ def calculate_daily_metrics(
     daily_payments: pd.DataFrame,
     daily_subscriptions: pd.DataFrame,
     quality_results: pd.DataFrame,
+    start: date,
+    end: date,
 ) -> pd.DataFrame:
-    """Вернуть по одной строке на дату и семь метрик со статусами.
+    """Вернуть по одной строке на дату периода [start, end) и метрики со статусами.
+
     Все входы — DataFrame. Для каждой метрики M выход содержит M и M_status.
     Пропущенные платежи/подписки не превращаются в нулевые значения.
     """
     payments = _by_day(daily_payments, PAYMENT_COLUMNS)
     subscriptions = _by_day(daily_subscriptions, SUBSCRIPTION_COLUMNS)
     quality = _quality_by_day(quality_results)
-    days = sorted(set(payments.index) | set(subscriptions.index))
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+    days = [start + timedelta(days=i) for i in range((end - start).days)]
     rows = []
 
     for day in days:
@@ -123,6 +117,7 @@ def calculate_daily_metrics(
         subscription = subscriptions.loc[day] if day in subscriptions.index else None
         values = {metric: None for metric in METRICS}
         if payment is not None:
+            values["refunded_payments"] = payment["refunded_payments"]
             values["revenue"] = payment["revenue"]
             values["successful_payments"] = payment["successful_payments"]
             attempts = payment["payment_attempts"]
@@ -154,7 +149,9 @@ def calculate_weekly_metrics(
     start: date,
     end: date,
 ) -> pd.DataFrame:
-    """Рассчитать семь метрик за ровно семь суток [start, end).
+    """Рассчитать метрики за ровно семь суток [start, end).
+
+    Активные подписки берутся ТОЛЬКО из периодного показателя С6.
     Частичная сумма за неполную неделю всегда маркируется partial.
     """
     if end - start != timedelta(days=7):
@@ -167,8 +164,8 @@ def calculate_weekly_metrics(
 
     values = {}
     statuses = {}
-    for metric in ("revenue", "successful_payments", "new_subscriptions", "cancelled_subscriptions"):
-        source = payments if metric in ("revenue", "successful_payments") else subscriptions
+    for metric in ("revenue", "successful_payments", "refunded_payments", "new_subscriptions", "cancelled_subscriptions"):
+        source = subscriptions if metric in SUBSCRIPTION_COLUMNS else payments
         present = [day for day in days if day in source.index and pd.notna(source.at[day, metric])]
         day_statuses = [_status(day, metric, quality) for day in present]
         if not present or all(status == "unavailable" for status in day_statuses):
