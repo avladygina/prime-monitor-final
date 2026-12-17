@@ -435,3 +435,46 @@ def load_and_save_data(
     )
 
     log.info("Загрузка данных успешно завершена")
+
+
+def load_period_active_subscriptions(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> int:
+    """Количество активных подписок за период по методике С6."""
+
+    if start >= end:
+        raise ValueError(
+            "Начало периода должно быть раньше конца"
+        )
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        SELECT COUNT(*)
+        FROM {schema}.subscriptions
+        WHERE started_at < :end
+          AND (
+              ended_at IS NULL
+              OR ended_at >= :start
+          )
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        active = conn.execute(
+            query,
+            {"start": start, "end": end},
+        ).scalar_one()
+
+    log.info(
+        "Активные подписки за период [%s, %s): %s",
+        start, end, active,
+    )
+
+    return int(active)

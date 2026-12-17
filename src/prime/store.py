@@ -356,3 +356,81 @@ def read_quality_results(
     result["day"] = pd.to_datetime(result["day"]).dt.date
 
     return result
+
+def save_period_active_subscriptions(
+    db_path: Path,
+    start: date,
+    end: date,
+    active: int,
+) -> None:
+
+    if start >= end:
+        raise ValueError("Некорректный период")
+
+    if active < 0:
+        raise ValueError("Количество подписок не может быть отрицательным")
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS period_active_subscriptions (
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    active_subscriptions INTEGER NOT NULL,
+                    PRIMARY KEY (period_start, period_end)
+                )
+            """)
+
+            conn.execute("""
+                INSERT INTO period_active_subscriptions (
+                    period_start,
+                    period_end,
+                    active_subscriptions
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT (period_start, period_end)
+                DO UPDATE SET
+                    active_subscriptions = excluded.active_subscriptions
+            """, (
+                start.isoformat(),
+                end.isoformat(),
+                active,
+            ))
+
+
+def read_period_active_subscriptions(
+    db_path: Path,
+    start: date,
+    end: date,
+) -> int | None:
+
+    if start >= end:
+        raise ValueError("Некорректный период")
+
+    if not db_path.exists():
+        return None
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        table = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'period_active_subscriptions'
+        """).fetchone()
+
+        if table is None:
+            return None
+
+        row = conn.execute("""
+            SELECT active_subscriptions
+            FROM period_active_subscriptions
+            WHERE period_start = ?
+              AND period_end = ?
+        """, (
+            start.isoformat(),
+            end.isoformat(),
+        )).fetchone()
+
+    return int(row[0]) if row is not None else None
