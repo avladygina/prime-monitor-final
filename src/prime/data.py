@@ -278,3 +278,108 @@ def load_daily_source_activity(
             )
 
     return pd.concat(results, ignore_index=True)
+
+
+def load_daily_quality_stats(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Загрузить статистику потенциальных ошибок в данных."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        WITH payment_groups AS (
+            SELECT
+                CAST(paid_at AS date) AS day,
+                subscription_id,
+                paid_at,
+                amount,
+                status,
+                COUNT(*) AS row_count
+            FROM {schema}.payments
+            WHERE paid_at >= :start
+              AND paid_at < :end
+            GROUP BY 1, 2, 3, 4, 5
+        ),
+        payment_stats AS (
+            SELECT
+                day,
+                CAST(SUM(
+                    CASE
+                        WHEN amount <= 0 THEN row_count
+                        ELSE 0
+                    END
+                ) AS bigint) AS nonpositive_payments,
+                CAST(SUM(
+                    CASE
+                        WHEN status = 'success'
+                             AND subscription_id IS NOT NULL
+                             AND amount IS NOT NULL
+                        THEN row_count - 1
+                        ELSE 0
+                    END
+                ) AS bigint) AS duplicate_success_payments
+            FROM payment_groups
+            GROUP BY day
+        ),
+        session_stats AS (
+            SELECT
+                CAST(started_at AS date) AS day,
+                COUNT(*) FILTER (
+                    WHERE ended_at < started_at
+                ) AS reversed_sessions
+            FROM {schema}.service_usage
+            WHERE started_at >= :start
+              AND started_at < :end
+            GROUP BY 1
+        )
+        SELECT
+            day,
+            'nonpositive_payments' AS check_name,
+            nonpositive_payments AS issue_count
+        FROM payment_stats
+
+        UNION ALL
+
+        SELECT
+            day,
+            'duplicate_success_payments' AS check_name,
+            duplicate_success_payments AS issue_count
+        FROM payment_stats
+
+        UNION ALL
+
+        SELECT
+            day,
+            'reversed_sessions' AS check_name,
+            reversed_sessions AS issue_count
+        FROM session_stats
+
+        ORDER BY day, check_name
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        result = pd.read_sql_query(
+            query,
+            conn,
+            params={"start": start, "end": end},
+        )
+
+    log.info(
+        "Загружена статистика качества за период [%s, %s): %s строк",
+        start,
+        end,
+        len(result),
+    )
+
+    return result
