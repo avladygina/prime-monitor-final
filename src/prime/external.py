@@ -158,63 +158,111 @@ def init_cbr_cache(db_path: Path) -> None:
                 )
             """)
 
-
 def get_cbr_rate(
     db_path: Path,
     request_date: date,
 ) -> CbrRate | None:
     """Получить курс из SQLite или через API Банка России."""
 
-    init_cbr_cache(db_path)
+    saved = None
 
-    with closing(sqlite3.connect(db_path)) as conn:
-        saved = conn.execute(
-            """
-            SELECT rate_date, rate
-            FROM cbr_rates
-            WHERE request_date = ?
-            """,
-            (request_date.isoformat(),),
-        ).fetchone()
+    try:
+        init_cbr_cache(db_path)
+
+        with closing(sqlite3.connect(db_path)) as conn:
+            saved = conn.execute(
+                """
+                SELECT rate_date, rate
+                FROM cbr_rates
+                WHERE request_date = ?
+                """,
+                (request_date.isoformat(),),
+            ).fetchone()
+
+    except (sqlite3.Error, OSError) as error:
+        log.warning("Не удалось прочитать кеш ЦБ: %s", error)
 
     if saved is not None:
-        log.info(
-            "Использован сохранённый курс USD на %s",
-            request_date,
-        )
+        try:
+            rate_date = date.fromisoformat(saved[0])
+            rate = Decimal(saved[1])
 
-        return CbrRate(
-            request_date=request_date,
-            rate_date=date.fromisoformat(saved[0]),
-            rate=Decimal(saved[1]),
-        )
+            if rate_date > request_date:
+                raise ValueError("Курс из будущего")
+
+            if not rate.is_finite() or rate <= 0:
+                raise ValueError("Некорректный курс")
+
+            log.info(
+                "Использован сохранённый курс USD на %s",
+                request_date,
+            )
+
+            return CbrRate(
+                request_date=request_date,
+                rate_date=rate_date,
+                rate=rate,
+            )
+
+        except (ValueError, InvalidOperation, TypeError) as error:
+            log.warning(
+                "Некорректный курс в кеше на %s: %s",
+                request_date,
+                error,
+            )
 
     result = fetch_cbr_rate(request_date)
 
     if result is None:
         return None
 
-    with closing(sqlite3.connect(db_path)) as conn:
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO cbr_rates
-                    (request_date, rate_date, rate)
-                VALUES (?, ?, ?)
-                ON CONFLICT(request_date) DO UPDATE SET
-                    rate_date = excluded.rate_date,
-                    rate = excluded.rate
-                """,
-                (
-                    result.request_date.isoformat(),
-                    result.rate_date.isoformat(),
-                    str(result.rate),
-                ),
-            )
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO cbr_rates
+                        (request_date, rate_date, rate)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(request_date) DO UPDATE SET
+                        rate_date = excluded.rate_date,
+                        rate = excluded.rate
+                    """,
+                    (
+                        result.request_date.isoformat(),
+                        result.rate_date.isoformat(),
+                        str(result.rate),
+                    ),
+                )
 
-    log.info(
-        "Курс USD на %s сохранён в SQLite",
-        request_date,
-    )
+        log.info(
+            "Курс USD на %s сохранён в SQLite",
+            request_date,
+        )
+
+    except (sqlite3.Error, OSError) as error:
+        log.warning(
+            "Не удалось сохранить курс в кеш: %s",
+            error,
+        )
 
     return result
+
+
+def convert_revenue_to_usd(
+    revenue: Decimal | None,
+    cbr_rate: CbrRate | None,
+) -> Decimal | None:
+    """Рассчитать валютный эквивалент выручки."""
+
+    if revenue is None or cbr_rate is None:
+        return None
+
+    if not cbr_rate.rate.is_finite() or cbr_rate.rate <= 0:
+        log.warning("Некорректный курс для пересчёта выручки")
+        return None
+
+    return (revenue / cbr_rate.rate).quantize(
+        Decimal("0.01")
+    )
+
