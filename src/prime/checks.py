@@ -1,8 +1,10 @@
+import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
 
 import pandas as pd
 
+log = logging.getLogger(__name__)
 
 EXPECTED_SOURCES = (
     "payments",
@@ -324,5 +326,22 @@ def run_quality_checks(
             target,
         )
     )
+
+    for result in results:
+        level = (
+            logging.WARNING
+            if result.status == "warning"
+            else logging.INFO
+        )
+
+        log.log(
+            level,
+            "%s | %s | %s | %s | %s",
+            result.day,
+            result.source,
+            result.check_name,
+            result.status,
+            result.message,
+        )
 
     return results
