@@ -1,0 +1,278 @@
+
+"""Локальное хранилище данных системы мониторинга ПРАЙМ."""
+
+import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from datetime import date
+from decimal import Decimal
+
+import pandas as pd
+
+
+log = logging.getLogger(__name__)
+
+
+def init_storage(db_path: Path) -> None:
+    """Создать локальную базу и необходимые таблицы."""
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS daily_payments (
+                    day TEXT PRIMARY KEY,
+                    payment_attempts INTEGER NOT NULL,
+                    successful_payments INTEGER NOT NULL,
+                    failed_payments INTEGER NOT NULL,
+                    refunded_payments INTEGER NOT NULL,
+                    revenue_kopecks INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_subscriptions (
+                    day TEXT PRIMARY KEY,
+                    active_subscriptions INTEGER NOT NULL,
+                    new_subscriptions INTEGER NOT NULL,
+                    cancelled_subscriptions INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS
+                daily_cancellations_by_channel (
+                    day TEXT NOT NULL,
+                    acquisition_channel TEXT NOT NULL,
+                    cancelled_subscriptions INTEGER NOT NULL,
+                    PRIMARY KEY (day, acquisition_channel)
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_source_activity (
+                    day TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    observed_hours INTEGER NOT NULL,
+                    first_event TEXT,
+                    last_event TEXT,
+                    PRIMARY KEY (day, source)
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_quality_stats (
+                    day TEXT NOT NULL,
+                    check_name TEXT NOT NULL,
+                    issue_count INTEGER NOT NULL,
+                    PRIMARY KEY (day, check_name)
+                );
+            """)
+
+    log.info("Локальное хранилище инициализировано")
+
+
+def to_kopecks(value) -> int | None:
+    """Перевести денежную сумму из рублей в копейки."""
+
+    if pd.isna(value):
+        return None
+
+    return int(Decimal(str(value)) * 100)
+
+
+def save_daily_data(
+    db_path: Path,
+    start: date,
+    end: date,
+    payments: pd.DataFrame,
+    subscriptions: pd.DataFrame,
+    cancellations: pd.DataFrame,
+    source_activity: pd.DataFrame,
+    quality_stats: pd.DataFrame,
+) -> None:
+    """Сохранить агрегаты за период [start, end) одной транзакцией."""
+
+    if start >= end:
+        raise ValueError("Начальная дата должна быть раньше конечной")
+
+    frames = {
+        "daily_payments": payments,
+        "daily_subscriptions": subscriptions,
+        "daily_cancellations_by_channel": cancellations,
+        "daily_source_activity": source_activity,
+        "daily_quality_stats": quality_stats,
+    }
+
+    # Проверяем, что все записи относятся к заданному периоду.
+    for table, frame in frames.items():
+        days = pd.to_datetime(frame["day"]).dt.date
+
+        if not ((days >= start) & (days < end)).all():
+            raise ValueError(
+                f"Таблица {table} содержит данные вне периода"
+            )
+
+    init_storage(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            # Удаляем предыдущие данные только за заданный период.
+            for table in frames:
+                conn.execute(
+                    f"DELETE FROM {table} "
+                    "WHERE day >= ? AND day < ?",
+                    (start.isoformat(), end.isoformat()),
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO daily_payments
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(row.day),
+                        int(row.payment_attempts),
+                        int(row.successful_payments),
+                        int(row.failed_payments),
+                        int(row.refunded_payments),
+                        to_kopecks(row.revenue),
+                    )
+                    for row in payments.itertuples(index=False)
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO daily_subscriptions
+                VALUES (?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(row.day),
+                        int(row.active_subscriptions),
+                        int(row.new_subscriptions),
+                        int(row.cancelled_subscriptions),
+                    )
+                    for row in subscriptions.itertuples(index=False)
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO daily_cancellations_by_channel
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (
+                        str(row.day),
+                        row.acquisition_channel,
+                        int(row.cancelled_subscriptions),
+                    )
+                    for row in cancellations.itertuples(index=False)
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO daily_source_activity
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(row.day),
+                        row.source,
+                        int(row.row_count),
+                        int(row.observed_hours),
+                        None if pd.isna(row.first_event)
+                        else row.first_event.isoformat(),
+                        None if pd.isna(row.last_event)
+                        else row.last_event.isoformat(),
+                    )
+                    for row in source_activity.itertuples(index=False)
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT INTO daily_quality_stats
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (
+                        str(row.day),
+                        row.check_name,
+                        int(row.issue_count),
+                    )
+                    for row in quality_stats.itertuples(index=False)
+                ],
+            )
+
+    log.info(
+        "Данные за период [%s, %s) сохранены в SQLite",
+        start,
+        end,
+    )
+
+
+def read_daily_data(
+    db_path: Path,
+    table: str,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Прочитать сохранённые агрегаты за период [start, end)."""
+
+    allowed_tables = {
+        "daily_payments",
+        "daily_subscriptions",
+        "daily_cancellations_by_channel",
+        "daily_source_activity",
+        "daily_quality_stats",
+    }
+
+    if table not in allowed_tables:
+        raise ValueError(f"Неизвестная таблица: {table}")
+
+    if start >= end:
+        raise ValueError(
+            "Начальная дата должна быть раньше конечной"
+        )
+
+    if not db_path.exists():
+        raise FileNotFoundError(
+            f"Локальное хранилище не найдено: {db_path}"
+        )
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        result = pd.read_sql_query(
+            f"""
+            SELECT *
+            FROM {table}
+            WHERE day >= ? AND day < ?
+            ORDER BY day
+            """,
+            conn,
+            params=(start.isoformat(), end.isoformat()),
+        )
+
+    result["day"] = pd.to_datetime(result["day"]).dt.date
+
+    if table == "daily_payments":
+        result["revenue"] = result.pop("revenue_kopecks").map(
+            lambda value: None
+            if pd.isna(value)
+            else Decimal(int(value)) / Decimal(100)
+        )
+
+    if table == "daily_source_activity":
+        for column in ("first_event", "last_event"):
+            result[column] = pd.to_datetime(
+                result[column], utc=True
+            )
+
+    log.info(
+        "Прочитано из %s за период [%s, %s): %s строк",
+        table,
+        start,
+        end,
+        len(result),
+    )
+
+    return result
