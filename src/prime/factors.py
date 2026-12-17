@@ -42,9 +42,22 @@ def calculate_factors(
         "revenue_delta": None,
         **dict.fromkeys(EFFECTS),
         "status": "unavailable",
+        "reason": None,
     }
+    # Нулевые знаменатели объясняем отдельно: avg_payment при нуле платежей отсутствует.
+    for metric, reason in (("active_subscriptions", "Отсутствуют активные подписки"),
+                           ("successful_payments", "Отсутствуют успешные платежи")):
+        if any(row[f"{metric}_status"] == "ok" and pd.notna(row[metric])
+               and row[metric] == 0 for row in (old, new)):
+            result["reason"] = reason
+            return pd.DataFrame([result])
+    if any(row[f"{metric}_status"] == "partial"
+           for row in (old, new) for metric in REQUIRED_METRICS):
+        result["reason"] = "Недостаточное качество данных"
+        return pd.DataFrame([result])
     if any(row[f"{metric}_status"] != "ok" or pd.isna(row[metric])
            for row in (old, new) for metric in REQUIRED_METRICS):
+        result["reason"] = "Отсутствуют необходимые метрики"
         return pd.DataFrame([result])
 
     factors = []
@@ -53,6 +66,7 @@ def calculate_factors(
         active, payments, revenue = (Fraction(str(row[name])) for name in
                                      ("active_subscriptions", "successful_payments", "revenue"))
         if active <= 0 or payments <= 0 or revenue < 0:
+            result["reason"] = "Некорректные значения метрик"
             return pd.DataFrame([result])
         if active.denominator != 1 or payments.denominator != 1 or (revenue * 100).denominator != 1:
             raise ValueError("Некорректные единицы недельных метрик")
@@ -103,8 +117,12 @@ def waterfall(factors: pd.DataFrame) -> Axes:
                                    for bar in group], padding=3)
     ax.axhline(0, color="#111827", linewidth=0.8)
     ax.set_title("Изменение недельной выручки")
-    ax.set_xlabel(f"{row.period_start - timedelta(days=7)} → {row.period_start} → "
-                  f"{row.period_end} (границы периодов)")
+    previous_start = row.period_start - timedelta(days=7)
+    previous_end = row.period_start - timedelta(days=1)
+    current_end = row.period_end - timedelta(days=1)
+    ax.set_xlabel(f"{row.period_start:%d.%m.%Y}–{current_end:%d.%m.%Y} против "
+                  f"{previous_start:%d.%m.%Y}–{previous_end:%d.%m.%Y}\n"
+                  "Порядок подстановок: активные подписки → платежи на подписку → средний платёж")
     ax.set_ylabel("тыс. ₽")
     ax.margins(y=0.2)
     return ax
