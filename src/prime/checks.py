@@ -257,6 +257,35 @@ def check_cancellation_reconciliation(
         f"Всего отмен: {total}, по каналам: {by_channel}",
     )]
 
+def check_subscription_presence(
+    subscriptions: pd.DataFrame,
+    target: date,
+) -> list[QualityCheck]:
+    """Проверить наличие дневного агрегата подписок."""
+
+    subscriptions = subscriptions.copy()
+    subscriptions["day"] = pd.to_datetime(
+        subscriptions["day"]
+    ).dt.date
+
+    current = subscriptions[
+        subscriptions["day"] == target
+    ]
+
+    row_count = len(current)
+
+    return [QualityCheck(
+        target,
+        "subscriptions",
+        "data_presence",
+        "ok" if row_count == 1 else "warning",
+        row_count,
+        1,
+        "Данные по подпискам присутствуют"
+        if row_count == 1
+        else "Отсутствует уникальная дневная запись по подпискам",
+    )]
+
 
 def run_quality_checks(
     activity: pd.DataFrame,
@@ -285,6 +314,13 @@ def run_quality_checks(
         check_cancellation_reconciliation(
             subscriptions,
             cancellations,
+            target,
+        )
+    )
+
+    results.extend(
+        check_subscription_presence(
+            subscriptions,
             target,
         )
     )

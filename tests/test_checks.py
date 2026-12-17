@@ -86,7 +86,7 @@ class TestChecks(unittest.TestCase):
     def test_normal_data(self):
         results = self.run_checks()
 
-        self.assertEqual(len(results), 16)
+        self.assertEqual(len(results), 17)
         self.assertTrue(
             all(result.status == "ok" for result in results)
         )
@@ -196,6 +196,27 @@ class TestChecks(unittest.TestCase):
         result = self.get_result("payments", "data_volume")
         self.assertEqual(result.status, "not_checked")
 
+    def test_missing_subscriptions(self):
+        self.subscriptions = self.subscriptions.iloc[:0]
 
+        result = self.get_result(
+            "subscriptions", "data_presence"
+        )
+
+        self.assertEqual(result.status, "warning")
+
+    def test_zero_subscriptions(self):
+        self.subscriptions["active_subscriptions"] = 0
+        self.subscriptions["new_subscriptions"] = 0
+        self.subscriptions["cancelled_subscriptions"] = 0
+
+        self.cancellations = self.cancellations.iloc[:0]
+
+        result = self.get_result(
+            "subscriptions", "data_presence"
+        )
+
+        self.assertEqual(result.status, "ok")
+        
 if __name__ == "__main__":
     unittest.main()
