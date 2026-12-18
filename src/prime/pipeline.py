@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pandas as pd
 from sqlalchemy import Engine
@@ -18,6 +19,10 @@ from prime.metrics import (
     calculate_weekly_metrics,
 )
 from prime.factors import calculate_factors
+from prime.external import (
+    get_cbr_rate,
+    convert_revenue_to_usd,
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,10 @@ class ReportData:
     factors: pd.DataFrame
     quality_results: pd.DataFrame
     cancellations: pd.DataFrame
+    usd_rate: Decimal | None
+    usd_rate_date: date | None
+    revenue_usd: Decimal | None
+    external_message: str | None
 
 
 def prepare_report(
@@ -161,6 +170,10 @@ def prepare_report(
         previous_week, current_week
     )
 
+    external = prepare_external_data(
+        settings, periods.target, daily_metrics
+    )
+
     return ReportData(
         periods=periods,
         daily_metrics=daily_metrics,
@@ -169,4 +182,47 @@ def prepare_report(
         factors=factors,
         quality_results=quality_results,
         cancellations=cancellations,
+        **external,
     )
+
+def prepare_external_data(
+    settings: Settings,
+    target: date,
+    daily_metrics: pd.DataFrame,
+) -> dict:
+    """Подготовить исторический курс и дневную выручку в USD."""
+
+    rate = get_cbr_rate(settings.sqlite_path, target)
+
+    result = {
+        "usd_rate": None,
+        "usd_rate_date": None,
+        "revenue_usd": None,
+        "external_message": None,
+    }
+
+    if rate is None:
+        result["external_message"] = (
+            f"Не удалось получить курс Банка России на {target}"
+        )
+        return result
+
+    result["usd_rate"] = rate.rate
+    result["usd_rate_date"] = rate.rate_date
+
+    row = daily_metrics.loc[
+        daily_metrics["day"] == target
+    ].iloc[0]
+
+    if row["revenue_status"] != "ok":
+        result["external_message"] = (
+            "Пересчёт в USD невозможен: "
+            "выручка недоступна или неполна"
+        )
+        return result
+
+    result["revenue_usd"] = convert_revenue_to_usd(
+        row["revenue"], rate
+    )
+
+    return result
