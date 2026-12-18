@@ -217,6 +217,6 @@ class TestChecks(unittest.TestCase):
         )
 
         self.assertEqual(result.status, "ok")
-        
+
 if __name__ == "__main__":
     unittest.main()
