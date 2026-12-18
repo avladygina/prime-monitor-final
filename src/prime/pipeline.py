@@ -13,7 +13,7 @@ from prime.data import (
     load_and_save_data,
     load_period_active_subscriptions,
 )
-from prime.store import read_daily_data
+from prime.store import read_daily_data, read_loaded_days
 from prime.checks import run_quality_checks
 from prime.metrics import (
     calculate_daily_metrics,
@@ -99,7 +99,7 @@ def prepare_report(
         analysis_start - timedelta(days=settings.history_days),
     )
 
-    load_and_save_data(
+    ensure_daily_data(
         engine, settings, load_start, report_date
     )
 
@@ -240,3 +240,32 @@ def run_report(
     save_report_results(settings.sqlite_path, result)
 
     return result
+
+
+def ensure_daily_data(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> None:
+    """Загрузить только отсутствующие в SQLite дни."""
+
+    loaded = read_loaded_days(
+        settings.sqlite_path, start, end
+    )
+
+    day = start
+
+    while day < end:
+        if day in loaded:
+            day += timedelta(days=1)
+            continue
+
+        missing_start = day
+
+        while day < end and day not in loaded:
+            day += timedelta(days=1)
+
+        load_and_save_data(
+            engine, settings, missing_start, day
+        )

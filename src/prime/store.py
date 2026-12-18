@@ -5,7 +5,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from prime.checks import QualityCheck
 
@@ -62,6 +62,10 @@ def init_storage(db_path: Path) -> None:
                     check_name TEXT NOT NULL,
                     issue_count INTEGER NOT NULL,
                     PRIMARY KEY (day, check_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS loaded_days (
+                    day TEXT NOT NULL PRIMARY KEY
                 );
             """)
 
@@ -202,6 +206,17 @@ def save_daily_data(
                         int(row.issue_count),
                     )
                     for row in quality_stats.itertuples(index=False)
+                ],
+            )
+
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO loaded_days (day)
+                VALUES (?)
+                """,
+                [
+                    ((start + timedelta(days=i)).isoformat(),)
+                    for i in range((end - start).days)
                 ],
             )
 
@@ -689,3 +704,35 @@ def read_report_data(
             )
 
     return result
+
+
+def read_loaded_days(
+    db_path: Path,
+    start: date,
+    end: date,
+) -> set[date]:
+    """Получить даты, данные за которые уже загружены."""
+
+    if start >= end:
+        raise ValueError("Некорректный период")
+
+    if not db_path.exists():
+        return set()
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        exists = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'loaded_days'
+        """).fetchone()
+
+        if exists is None:
+            return set()
+
+        rows = conn.execute("""
+            SELECT day
+            FROM loaded_days
+            WHERE day >= ? AND day < ?
+        """, (start.isoformat(), end.isoformat())).fetchall()
+
+    return {date.fromisoformat(row[0]) for row in rows}
