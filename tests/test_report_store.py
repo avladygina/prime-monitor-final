@@ -5,7 +5,15 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+
+
 import pandas as pd
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch, call
+
+from prime.replay import run_replay, get_next_replay_date
+from prime.store import read_last_replay_date
 
 from prime.pipeline import ReportData, get_report_periods
 from prime.store import save_report_results, read_report_data
@@ -149,6 +157,90 @@ class TestReportStore(unittest.TestCase):
             Decimal("30000.50"),
         )
 
+    def test_replay_after_failure(self):
+        target = self.periods.report_date
+
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            start_date=target,
+            end_date=target,
+        )
+
+        engine = object()
+
+        quality = pd.concat(
+            [self.result.quality_results,
+             self.result.quality_results],
+            ignore_index=True,
+        )
+
+        incorrect = replace(
+            self.result,
+            quality_results=quality,
+        )
+
+        with patch(
+            "prime.pipeline.prepare_report",
+            side_effect=[incorrect, self.result],
+        ) as prepare:
+
+            with self.assertRaises(ValueError):
+                run_replay(engine, settings)
+
+            self.assertIsNone(
+                read_last_replay_date(self.db_path)
+            )
+
+            self.assertTrue(
+                self.read("daily_metrics").empty
+            )
+
+            run_replay(engine, settings)
+
+            self.assertEqual(
+                prepare.call_args_list,
+                [
+                    call(engine, settings, target),
+                    call(engine, settings, target),
+                ],
+            )
+
+        self.assertEqual(
+            read_last_replay_date(self.db_path),
+            target,
+        )
+
+        self.assertIsNone(
+            get_next_replay_date(settings)
+        )
+
+    def test_replay_next_date(self):
+        target = self.periods.report_date
+
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            start_date=target,
+            end_date=target + timedelta(days=10),
+        )
+
+        save_report_results(self.db_path, self.result)
+
+        # Обычный отчёт не меняет состояние replay.
+        self.assertEqual(
+            get_next_replay_date(settings), target
+        )
+
+        save_report_results(
+            self.db_path,
+            self.result,
+            advance_replay=True,
+        )
+
+        # После успешного запуска переходим ровно на один день.
+        self.assertEqual(
+            get_next_replay_date(settings),
+            target + timedelta(days=1),
+        )
 
 if __name__ == "__main__":
     unittest.main()

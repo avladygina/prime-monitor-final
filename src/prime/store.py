@@ -590,7 +590,12 @@ def write_report_frame(
     )
 
 
-def save_report_results(db_path: Path, result) -> None:
+def save_report_results(
+    db_path: Path,
+    result,
+    *,
+    advance_replay: bool = False,
+) -> None:
     """Сохранить рассчитанные результаты одной транзакцией."""
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -629,6 +634,22 @@ def save_report_results(db_path: Path, result) -> None:
             write_report_frame(
                 conn, "quality_results", result.quality_results
             )
+
+            if advance_replay:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS replay_state (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        last_report_date TEXT NOT NULL
+                    )
+                """)
+
+                conn.execute("""
+                    INSERT INTO replay_state (id, last_report_date)
+                    VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        last_report_date = excluded.last_report_date
+                    WHERE excluded.last_report_date > replay_state.last_report_date
+                """, (result.periods.report_date.isoformat(),))
 
     log.info(
         "Результаты отчёта за %s сохранены",
@@ -736,3 +757,28 @@ def read_loaded_days(
         """, (start.isoformat(), end.isoformat())).fetchall()
 
     return {date.fromisoformat(row[0]) for row in rows}
+
+
+def read_last_replay_date(db_path: Path) -> date | None:
+    """Получить последнюю успешно обработанную дату replay."""
+
+    if not db_path.exists():
+        return None
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        exists = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'replay_state'
+        """).fetchone()
+
+        if exists is None:
+            return None
+
+        row = conn.execute("""
+            SELECT last_report_date
+            FROM replay_state
+            WHERE id = 1
+        """).fetchone()
+
+    return date.fromisoformat(row[0]) if row else None

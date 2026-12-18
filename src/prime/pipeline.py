@@ -232,12 +232,18 @@ def run_report(
     engine: Engine,
     settings: Settings,
     report_date: date,
+    *,
+    advance_replay: bool = False,
 ) -> ReportData:
     """Рассчитать и сохранить результаты отчёта."""
 
     result = prepare_report(engine, settings, report_date)
 
-    save_report_results(settings.sqlite_path, result)
+    save_report_results(
+        settings.sqlite_path,
+        result,
+        advance_replay=advance_replay,
+    )
 
     return result
 
