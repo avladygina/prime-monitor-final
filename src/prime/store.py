@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from datetime import date
 from decimal import Decimal
+from prime.checks import QualityCheck
 
 import pandas as pd
 
@@ -276,3 +277,160 @@ def read_daily_data(
     )
 
     return result
+
+def save_quality_results(
+    db_path: Path,
+    target: date,
+    results: list[QualityCheck],
+) -> None:
+
+    if not results:
+        raise ValueError("Список результатов проверок пуст")
+
+    if any(result.day != target for result in results):
+        raise ValueError("Результаты относятся к другой дате")
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS quality_results (
+                    day TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    check_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    actual REAL,
+                    threshold REAL,
+                    message TEXT NOT NULL,
+                    PRIMARY KEY (day, source, check_name)
+                )
+            """)
+
+            conn.execute(
+                "DELETE FROM quality_results WHERE day = ?",
+                (target.isoformat(),),
+            )
+
+            conn.executemany("""
+                INSERT INTO quality_results (
+                    day, source, check_name, status,
+                    actual, threshold, message
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, [
+                (
+                    result.day.isoformat(),
+                    result.source,
+                    result.check_name,
+                    result.status,
+                    result.actual,
+                    result.threshold,
+                    result.message,
+                )
+                for result in results
+            ])
+def read_quality_results(
+    db_path: Path,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+
+    if start >= end:
+        raise ValueError("Начало периода должно быть раньше конца")
+
+    if not db_path.exists():
+        raise FileNotFoundError(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        result = pd.read_sql_query("""
+            SELECT *
+            FROM quality_results
+            WHERE day >= ? AND day < ?
+            ORDER BY day, source, check_name
+        """, conn, params=(
+            start.isoformat(),
+            end.isoformat(),
+        ))
+
+    result["day"] = pd.to_datetime(result["day"]).dt.date
+
+    return result
+
+def save_period_active_subscriptions(
+    db_path: Path,
+    start: date,
+    end: date,
+    active: int,
+) -> None:
+
+    if start >= end:
+        raise ValueError("Некорректный период")
+
+    if active < 0:
+        raise ValueError("Количество подписок не может быть отрицательным")
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS period_active_subscriptions (
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    active_subscriptions INTEGER NOT NULL,
+                    PRIMARY KEY (period_start, period_end)
+                )
+            """)
+
+            conn.execute("""
+                INSERT INTO period_active_subscriptions (
+                    period_start,
+                    period_end,
+                    active_subscriptions
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT (period_start, period_end)
+                DO UPDATE SET
+                    active_subscriptions = excluded.active_subscriptions
+            """, (
+                start.isoformat(),
+                end.isoformat(),
+                active,
+            ))
+
+
+def read_period_active_subscriptions(
+    db_path: Path,
+    start: date,
+    end: date,
+) -> int | None:
+
+    if start >= end:
+        raise ValueError("Некорректный период")
+
+    if not db_path.exists():
+        return None
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        table = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'period_active_subscriptions'
+        """).fetchone()
+
+        if table is None:
+            return None
+
+        row = conn.execute("""
+            SELECT active_subscriptions
+            FROM period_active_subscriptions
+            WHERE period_start = ?
+              AND period_end = ?
+        """, (
+            start.isoformat(),
+            end.isoformat(),
+        )).fetchone()
+
+    return int(row[0]) if row is not None else None

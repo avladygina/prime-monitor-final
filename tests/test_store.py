@@ -10,11 +10,15 @@ from pathlib import Path
 
 import pandas as pd
 
+from prime.checks import QualityCheck
+
 from prime.store import (
     init_storage,
     to_kopecks,
     save_daily_data,
     read_daily_data,
+    save_quality_results,
+    read_quality_results,
 )
 
 
@@ -163,6 +167,51 @@ class TestStore(unittest.TestCase):
         self.assertEqual(
             len(self.read("daily_subscriptions")), 1
         )
+
+
+    def test_quality_results_no_duplicates(self):
+        results = [
+            QualityCheck(
+                self.start, "payments", "data_presence",
+                "ok", 100, 1, "Данные присутствуют"
+            ),
+            QualityCheck(
+                self.start, "payments", "nonpositive_payments",
+                "ok", 0, 0, "Количество нарушений: 0"
+            ),
+        ]
+
+        save_quality_results(
+            self.db_path, self.start, results
+        )
+        save_quality_results(
+            self.db_path, self.start, results
+        )
+
+        saved = read_quality_results(
+            self.db_path, self.start, self.end
+        )
+
+        self.assertEqual(len(saved), 2)
+
+        updated = [
+            QualityCheck(
+                self.start, "payments", "data_presence",
+                "warning", 0, 1, "Данные отсутствуют"
+            ),
+        ]
+
+        save_quality_results(
+            self.db_path, self.start, updated
+        )
+
+        saved = read_quality_results(
+            self.db_path, self.start, self.end
+        )
+
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved.iloc[0]["status"], "warning")
+        self.assertEqual(saved.iloc[0]["actual"], 0)
 
 
 if __name__ == "__main__":
