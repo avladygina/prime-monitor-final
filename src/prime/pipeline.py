@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+from prime.store import save_report_results
 
 import pandas as pd
 from sqlalchemy import Engine
@@ -224,5 +225,18 @@ def prepare_external_data(
     result["revenue_usd"] = convert_revenue_to_usd(
         row["revenue"], rate
     )
+
+    return result
+
+def run_report(
+    engine: Engine,
+    settings: Settings,
+    report_date: date,
+) -> ReportData:
+    """Рассчитать и сохранить результаты отчёта."""
+
+    result = prepare_report(engine, settings, report_date)
+
+    save_report_results(settings.sqlite_path, result)
 
     return result
