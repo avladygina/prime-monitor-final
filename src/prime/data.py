@@ -307,7 +307,8 @@ def load_daily_quality_stats(
             SELECT
                 CAST(paid_at AS date) AS day,
                 COUNT(*) FILTER (
-                    WHERE amount <= 0
+                    WHERE status = 'success'
+                      AND (amount IS NULL OR amount <= 0)
                 ) AS nonpositive_payments
             FROM {schema}.payments
             WHERE paid_at >= :start
