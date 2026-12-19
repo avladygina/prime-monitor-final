@@ -10,7 +10,9 @@ from datetime import date, timedelta
 
 from prime.config import load_settings, get_engine
 from prime.log import setup_logging
-from prime.pipeline import run_report
+from prime.pipeline import run_report, prepare_notifications
+from prime.store import read_pending_notifications, mark_notification_sent
+from prime.telegram import send_message, TelegramError
 from prime.replay import run_replay
 
 log = logging.getLogger(__name__)
@@ -43,6 +45,31 @@ def command_lock(db_path: Path):
             conn.rollback()
 
 
+def deliver_pending_notifications(settings, report_date=None) -> bool:
+    """Отправить сохранённые уведомления и отметить успешную доставку."""
+
+    for notification in read_pending_notifications(settings.sqlite_path):
+        if report_date is not None and notification.report_date != report_date:
+            continue
+
+        try:
+            send_message(
+                settings.telegram_token,
+                settings.telegram_chat_id,
+                notification.text,
+            )
+        except TelegramError as error:
+            log.warning("Уведомление не отправлено: %s", error)
+            return False
+
+        mark_notification_sent(
+            settings.sqlite_path, notification.key
+        )
+        log.info("Уведомление отправлено: %s", notification.key)
+
+    return True
+
+
 def main() -> int:
     """Обработать аргументы командной строки."""
 
@@ -68,10 +95,22 @@ def main() -> int:
         help="Дата отчёта в формате ГГГГ-ММ-ДД",
     )
 
+    report_cmd.add_argument(
+        "--console",
+        action="store_true",
+        help="Вывести отчёт в консоль без отправки сообщений",
+    )
+
     # Обработка следующего исторического дня
-    commands.add_parser(
+    replay_cmd = commands.add_parser(
         "replay",
         help="Обработать следующий день из истории",
+    )
+
+    replay_cmd.add_argument(
+        "--console",
+        action="store_true",
+        help="Вывести отчёт в консоль без отправки сообщений",
     )
 
     # Пересчёт исторического периода
@@ -117,10 +156,16 @@ def main() -> int:
 
             if args.command == "report":
                 log.info("Дата отчёта: %s", args.date)
-                result = run_report(engine, settings, args.date)
+                result = run_report(
+                    engine, settings, args.date,
+                    queue_notifications=not args.console,
+                )
 
             elif args.command == "replay":
-                result = run_replay(engine, settings)
+                result = run_replay(
+                    engine, settings,
+                    queue_notifications=not args.console,
+                )
 
             else:
                 day = args.start
@@ -141,6 +186,21 @@ def main() -> int:
 
                 if result.external_message:
                     log.warning("%s", result.external_message)
+
+            delivered = True
+
+            if not args.console:
+                delivered = deliver_pending_notifications(
+                    settings,
+                    report_date=args.date if args.command == "report" else None,
+                )
+
+            if result is not None and (args.console or not delivered):
+                for notification in prepare_notifications(
+                    result, args.command == "replay"
+                ):
+                    print(notification.text)
+                    print()
 
             return 0
 

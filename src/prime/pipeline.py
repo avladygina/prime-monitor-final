@@ -3,7 +3,8 @@
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
-from prime.store import save_report_results, read_open_incidents
+from prime.store import save_report_results, read_open_incidents, Notification
+from prime.report import format_report, format_alert
 from prime.alerts import (
     AlertResult,
     Incident,
@@ -236,12 +237,54 @@ def prepare_external_data(
 
     return result
 
+def prepare_notifications(
+    result: ReportData,
+    advance_replay: bool,
+) -> list[Notification]:
+    """Подготовить дневной отчёт и отдельные предупреждения."""
+
+    report_date = result.periods.report_date
+
+    notifications = [
+        Notification(
+            key=f"report:{report_date}",
+            report_date=report_date,
+            text=format_report(result),
+        )
+    ]
+
+    new_keys = {
+        (incident.rule_id, incident.channel)
+        for incident in result.new_incidents
+    }
+
+    for alert in result.alert_results:
+        if alert.status != "anomaly":
+            continue
+
+        if advance_replay and (
+            alert.rule_id, alert.channel
+        ) not in new_keys:
+            continue
+
+        notifications.append(
+            Notification(
+                key=f"alert:{alert.day}:{alert.rule_id}:{alert.channel or ''}",
+                report_date=report_date,
+                text=format_alert(alert),
+            )
+        )
+
+    return notifications
+
+
 def run_report(
     engine: Engine,
     settings: Settings,
     report_date: date,
     *,
     advance_replay: bool = False,
+    queue_notifications: bool = False,
 ) -> ReportData:
     """Рассчитать и сохранить результаты отчёта."""
 
@@ -281,6 +324,8 @@ def run_report(
         advance_replay=advance_replay,
         alert_results=result.alert_results,
         incident_changes=incident_changes,
+        notifications=prepare_notifications(result, advance_replay)
+        if queue_notifications else None,
     )
 
     return result

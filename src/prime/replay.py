@@ -32,6 +32,8 @@ def get_next_replay_date(settings: Settings) -> date | None:
 def run_replay(
     engine: Engine,
     settings: Settings,
+    *,
+    queue_notifications: bool = False,
 ) -> ReportData | None:
     """Обработать следующий день из истории."""
 
@@ -48,4 +50,5 @@ def run_replay(
         settings,
         report_date,
         advance_replay=True,
+        queue_notifications=queue_notifications,
     )
