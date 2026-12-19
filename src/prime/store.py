@@ -5,9 +5,9 @@ import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from prime.alerts import AlertResult, Incident, CHANNEL_RULE
 from prime.checks import QualityCheck
 
@@ -546,6 +546,15 @@ REPORT_KEYS = {
 }
 
 
+@dataclass(frozen=True)
+class Notification:
+    """Сообщение для отправки в Telegram."""
+
+    key: str
+    report_date: date
+    text: str
+
+
 def create_report_tables(conn: sqlite3.Connection) -> None:
     """Создать таблицы для рассчитанных результатов."""
 
@@ -621,6 +630,7 @@ def save_report_results(
     advance_replay: bool = False,
     alert_results: list[AlertResult] | None = None,
     incident_changes: list[Incident] | None = None,
+    notifications: list[Notification] | None = None,
 ) -> None:
     """Сохранить рассчитанные результаты одной транзакцией."""
 
@@ -684,6 +694,9 @@ def save_report_results(
                 )
                 frame["channel"] = frame["channel"].fillna("")
                 write_report_frame(conn, "alert_incidents", frame)
+
+            if notifications:
+                write_notifications(conn, notifications)
 
             if advance_replay:
                 conn.execute("""
@@ -874,3 +887,79 @@ def read_open_incidents(db_path: Path) -> list[Incident]:
         )
         for rule_id, channel, opened_at, last_anomaly_at in rows
     ]
+
+
+def write_notifications(
+    conn: sqlite3.Connection,
+    notifications: list[Notification],
+) -> None:
+    """Сохранить уведомления без повторного добавления."""
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS notification_queue (
+            notification_key TEXT PRIMARY KEY NOT NULL,
+            report_date TEXT NOT NULL,
+            message TEXT NOT NULL,
+            sent_at TEXT
+        )
+    """)
+
+    conn.executemany("""
+        INSERT INTO notification_queue (
+            notification_key, report_date, message
+        )
+        VALUES (?, ?, ?)
+        ON CONFLICT(notification_key) DO NOTHING
+    """, [
+        (
+            notification.key,
+            notification.report_date.isoformat(),
+            notification.text,
+        )
+        for notification in notifications
+    ])
+
+
+def read_pending_notifications(db_path: Path) -> list[Notification]:
+    """Прочитать уведомления, которые ещё не отправлены."""
+
+    if not db_path.exists():
+        return []
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        exists = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'notification_queue'
+        """).fetchone()
+
+        if exists is None:
+            return []
+
+        rows = conn.execute("""
+            SELECT notification_key, report_date, message
+            FROM notification_queue
+            WHERE sent_at IS NULL
+            ORDER BY report_date, rowid
+        """).fetchall()
+
+    return [
+        Notification(key, date.fromisoformat(report_date), message)
+        for key, report_date, message in rows
+    ]
+
+
+def mark_notification_sent(db_path: Path, key: str) -> None:
+    """Отметить успешно отправленное уведомление."""
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("""
+                UPDATE notification_queue
+                SET sent_at = ?
+                WHERE notification_key = ?
+                  AND sent_at IS NULL
+            """, (
+                datetime.now(timezone.utc).isoformat(),
+                key,
+            ))

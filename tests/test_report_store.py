@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -17,7 +18,12 @@ from prime.store import read_last_replay_date
 
 from prime.pipeline import ReportData, get_report_periods, run_report
 from prime.alerts import AlertResult, Incident
-from prime.store import read_open_incidents
+from prime.store import (
+    read_open_incidents,
+    Notification,
+    read_pending_notifications,
+    mark_notification_sent,
+)
 from prime.store import save_report_results, read_report_data
 
 
@@ -391,6 +397,68 @@ class TestReportStore(unittest.TestCase):
         self.assertTrue(self.read("daily_metrics").empty)
         self.assertTrue(self.read("alert_results").empty)
         self.assertTrue(self.read("alert_incidents").empty)
+        self.assertIsNone(read_last_replay_date(self.db_path))
+
+
+
+    def test_notification_delivery_state(self):
+        day = self.periods.report_date
+
+        report = Notification(
+            f"report:{day}", day, "Дневной отчёт"
+        )
+        alert = Notification(
+            f"alert:revenue_drop:{day}", day, "Снижение выручки"
+        )
+
+        self.assertEqual(read_pending_notifications(self.db_path), [])
+
+        save_report_results(
+            self.db_path,
+            self.result,
+            notifications=[report, alert],
+        )
+
+        self.assertEqual(
+            read_pending_notifications(self.db_path),
+            [report, alert],
+        )
+
+        mark_notification_sent(self.db_path, report.key)
+
+        # Повторный запуск не добавляет отправленный отчёт.
+        save_report_results(
+            self.db_path,
+            self.result,
+            notifications=[report, alert],
+        )
+
+        self.assertEqual(
+            read_pending_notifications(self.db_path),
+            [alert],
+        )
+
+        mark_notification_sent(self.db_path, alert.key)
+
+        self.assertEqual(read_pending_notifications(self.db_path), [])
+
+
+    def test_notification_rollback(self):
+        day = self.periods.report_date
+
+        valid = Notification("report:test", day, "Отчёт")
+        invalid = Notification("alert:test", day, None)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            save_report_results(
+                self.db_path,
+                self.result,
+                advance_replay=True,
+                notifications=[valid, invalid],
+            )
+
+        self.assertTrue(self.read("daily_metrics").empty)
+        self.assertEqual(read_pending_notifications(self.db_path), [])
         self.assertIsNone(read_last_replay_date(self.db_path))
 
 if __name__ == "__main__":
