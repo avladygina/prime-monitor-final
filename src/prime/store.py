@@ -7,6 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from datetime import date, timedelta
 from decimal import Decimal
+from dataclasses import asdict
+from prime.alerts import AlertResult, Incident, CHANNEL_RULE
 from prime.checks import QualityCheck
 
 import pandas as pd
@@ -502,6 +504,26 @@ REPORT_TABLES = {
         "revenue_usd": "TEXT",
         "external_message": "TEXT",
     },
+    "alert_results": {
+        "day": "TEXT NOT NULL",
+        "rule_id": "TEXT NOT NULL",
+        "channel": "TEXT NOT NULL",
+        "value": "REAL",
+        "median": "REAL",
+        "mad": "REAL",
+        "threshold": "REAL",
+        "history_count": "INTEGER",
+        "status": "TEXT NOT NULL",
+        "reason": "TEXT",
+    },
+    "alert_incidents": {
+        "rule_id": "TEXT NOT NULL",
+        "channel": "TEXT NOT NULL",
+        "opened_at": "TEXT NOT NULL",
+        "last_anomaly_at": "TEXT NOT NULL",
+        "closed_at": "TEXT",
+        "status": "TEXT NOT NULL",
+    },
     "quality_results": {
         "day": "TEXT NOT NULL",
         "source": "TEXT NOT NULL",
@@ -519,6 +541,8 @@ REPORT_KEYS = {
     "factor_results": ("period_start", "period_end"),
     "external_metrics": ("day",),
     "quality_results": ("day", "source", "check_name"),
+    "alert_results": ("day", "rule_id", "channel"),
+    "alert_incidents": ("rule_id", "channel", "opened_at"),
 }
 
 
@@ -595,6 +619,8 @@ def save_report_results(
     result,
     *,
     advance_replay: bool = False,
+    alert_results: list[AlertResult] | None = None,
+    incident_changes: list[Incident] | None = None,
 ) -> None:
     """Сохранить рассчитанные результаты одной транзакцией."""
 
@@ -634,6 +660,30 @@ def save_report_results(
             write_report_frame(
                 conn, "quality_results", result.quality_results
             )
+
+            if alert_results is not None:
+                if any(item.day != result.periods.target
+                       for item in alert_results):
+                    raise ValueError("Алёрты относятся к другой дате")
+
+                frame = pd.DataFrame(
+                    [asdict(item) for item in alert_results],
+                    columns=list(REPORT_TABLES["alert_results"]),
+                )
+                frame["channel"] = frame["channel"].fillna("")
+
+                conn.execute(
+                    "DELETE FROM alert_results WHERE day = ?",
+                    (result.periods.target.isoformat(),),
+                )
+                write_report_frame(conn, "alert_results", frame)
+
+            if advance_replay and incident_changes:
+                frame = pd.DataFrame(
+                    [asdict(item) for item in incident_changes]
+                )
+                frame["channel"] = frame["channel"].fillna("")
+                write_report_frame(conn, "alert_incidents", frame)
 
             if advance_replay:
                 conn.execute("""
@@ -676,6 +726,8 @@ def read_report_data(
         return pd.DataFrame(columns=columns)
 
     date_column = "day" if "day" in columns else "period_end"
+    if table == "alert_incidents":
+        date_column = "opened_at"
 
     with closing(sqlite3.connect(db_path)) as conn:
         exists = conn.execute("""
@@ -699,7 +751,13 @@ def read_report_data(
             params=(start.isoformat(), end.isoformat()),
         )
 
-    for column in ("day", "period_start", "period_end", "usd_rate_date"):
+    if table in ("alert_results", "alert_incidents"):
+        result.loc[result["rule_id"] != CHANNEL_RULE, "channel"] = None
+
+    for column in (
+        "day", "period_start", "period_end", "usd_rate_date",
+        "opened_at", "last_anomaly_at", "closed_at",
+    ):
         if column in result:
             result[column] = pd.to_datetime(result[column]).dt.date
 
@@ -782,3 +840,22 @@ def read_last_replay_date(db_path: Path) -> date | None:
         """).fetchone()
 
     return date.fromisoformat(row[0]) if row else None
+
+
+def read_open_incidents(db_path: Path) -> list[Incident]:
+    """Прочитать открытые инциденты для очередного запуска replay."""
+
+    frame = read_report_data(
+        db_path, "alert_incidents", date.min, date.max
+    )
+
+    return [
+        Incident(
+            rule_id=row.rule_id,
+            channel=None if pd.isna(row.channel) else row.channel,
+            opened_at=row.opened_at,
+            last_anomaly_at=row.last_anomaly_at,
+        )
+        for row in frame.itertuples(index=False)
+        if row.status == "open"
+    ]
