@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -12,12 +13,23 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch, call
 
+from prime.cli import command_lock, main
 from prime.replay import run_replay, get_next_replay_date
 from prime.store import read_last_replay_date
 
-from prime.pipeline import ReportData, get_report_periods, run_report
+from prime.pipeline import (
+    ReportData,
+    get_report_periods,
+    run_report,
+    prepare_notifications,
+)
 from prime.alerts import AlertResult, Incident
-from prime.store import read_open_incidents
+from prime.store import (
+    read_open_incidents,
+    Notification,
+    read_pending_notifications,
+    mark_notification_sent,
+)
 from prime.store import save_report_results, read_report_data
 
 
@@ -259,7 +271,7 @@ class TestReportStore(unittest.TestCase):
         settings = SimpleNamespace(
             sqlite_path=self.db_path,
             start_date=first_date,
-            end_date=first_date + timedelta(days=2),
+            end_date=first_date + timedelta(days=3),
             history_days=28,
             alert_mad_multiplier=5,
         )
@@ -280,6 +292,7 @@ class TestReportStore(unittest.TestCase):
                     if day in (
                         first_target,
                         first_target + timedelta(days=1),
+                        first_target + timedelta(days=3),
                     )
                     else Decimal("30000.50"),
                 }
@@ -320,14 +333,14 @@ class TestReportStore(unittest.TestCase):
             self.assertIsNone(read_last_replay_date(self.db_path))
 
             # Первый день аномалии открывает инцидент.
-            first = run_replay(engine, settings)
+            first = run_replay(engine, settings, queue_notifications=True)
             self.assertEqual(len(first.new_incidents), 1)
             self.assertEqual(
                 first.new_incidents[0].rule_id, "revenue_drop"
             )
 
             # Продолжение аномалии не открывает новый инцидент.
-            second = run_replay(engine, settings)
+            second = run_replay(engine, settings, queue_notifications=True)
             self.assertEqual(second.new_incidents, [])
 
             active = read_open_incidents(self.db_path)
@@ -344,13 +357,40 @@ class TestReportStore(unittest.TestCase):
             )
 
             # Возвращение к норме закрывает инцидент.
-            third = run_replay(engine, settings)
+            third = run_replay(engine, settings, queue_notifications=True)
             self.assertEqual(third.new_incidents, [])
             self.assertEqual(read_open_incidents(self.db_path), [])
 
-        incidents = self.read("alert_incidents")
-        self.assertEqual(len(incidents), 1)
+            # Новая аномалия после закрытия открывает новый инцидент.
+            fourth = run_replay(engine, settings, queue_notifications=True)
+            self.assertEqual(len(fourth.new_incidents), 1)
+            self.assertEqual(
+                fourth.new_incidents[0].opened_at,
+                first_target + timedelta(days=3),
+            )
+
+        incidents = read_report_data(
+            self.db_path,
+            "alert_incidents",
+            first_target,
+            first_target + timedelta(days=4),
+        )
+
+        self.assertEqual(len(incidents), 2)
         self.assertEqual(incidents.iloc[0]["status"], "closed")
+        self.assertEqual(incidents.iloc[1]["status"], "open")
+
+        pending = read_pending_notifications(self.db_path)
+
+        self.assertEqual(
+            len([n for n in pending if n.key.startswith("report:")]),
+            4,
+        )
+        self.assertEqual(
+            len([n for n in pending if n.key.startswith("alert:")]),
+            2,
+        )
+
 
 
     def test_alert_state_rollback(self):
@@ -376,6 +416,223 @@ class TestReportStore(unittest.TestCase):
         self.assertTrue(self.read("alert_results").empty)
         self.assertTrue(self.read("alert_incidents").empty)
         self.assertIsNone(read_last_replay_date(self.db_path))
+
+    def test_long_report_notification(self):
+        long_report = "А" * 5000
+
+        with patch(
+            "prime.pipeline.format_report",
+            return_value=long_report,
+        ):
+            notifications = prepare_notifications(
+                self.result,
+                advance_replay=False,
+            )
+
+        self.assertLessEqual(
+            len(notifications[0].text),
+            4096,
+        )
+        self.assertIn(
+            "сокращена",
+            notifications[0].text,
+        )
+
+    def test_notification_delivery_state(self):
+        day = self.periods.report_date
+
+        report = Notification(
+            f"report:{day}", day, "Дневной отчёт"
+        )
+        alert = Notification(
+            f"alert:revenue_drop:{day}", day, "Снижение выручки"
+        )
+
+        self.assertEqual(read_pending_notifications(self.db_path), [])
+
+        save_report_results(
+            self.db_path,
+            self.result,
+            notifications=[report, alert],
+        )
+
+        self.assertEqual(
+            read_pending_notifications(self.db_path),
+            [report, alert],
+        )
+
+        mark_notification_sent(self.db_path, report.key)
+
+        # Повторный запуск не добавляет отправленный отчёт.
+        save_report_results(
+            self.db_path,
+            self.result,
+            notifications=[report, alert],
+        )
+
+        self.assertEqual(
+            read_pending_notifications(self.db_path),
+            [alert],
+        )
+
+        mark_notification_sent(self.db_path, alert.key)
+
+        self.assertEqual(read_pending_notifications(self.db_path), [])
+
+
+    def test_notification_rollback(self):
+        day = self.periods.report_date
+
+        valid = Notification("report:test", day, "Отчёт")
+        invalid = Notification("alert:test", day, None)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            save_report_results(
+                self.db_path,
+                self.result,
+                advance_replay=True,
+                notifications=[valid, invalid],
+            )
+
+        self.assertTrue(self.read("daily_metrics").empty)
+        self.assertEqual(read_pending_notifications(self.db_path), [])
+        self.assertIsNone(read_last_replay_date(self.db_path))
+
+
+
+    def test_command_lock(self):
+        with self.assertRaises(RuntimeError):
+            with command_lock(self.db_path) as first:
+                self.assertTrue(first)
+
+                with command_lock(self.db_path) as second:
+                    self.assertFalse(second)
+
+                raise RuntimeError("Тестовая ошибка")
+
+        # После ошибки следующий запуск получает блокировку.
+        with command_lock(self.db_path) as acquired:
+            self.assertTrue(acquired)
+
+
+    def test_replay_skips_when_locked(self):
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            log_path=self.db_path.parent / "test.log",
+        )
+
+        with command_lock(self.db_path) as acquired:
+            self.assertTrue(acquired)
+
+            with (
+                patch("sys.argv", ["prime", "replay"]),
+                patch("prime.cli.load_settings", return_value=settings),
+                patch("prime.cli.setup_logging"),
+                patch("prime.cli.get_engine") as connect,
+            ):
+                self.assertEqual(main(), 0)
+                connect.assert_not_called()
+
+        self.assertIsNone(read_last_replay_date(self.db_path))
+
+
+    def test_delivery_retry(self):
+        from prime.telegram import TelegramError
+
+        target = self.periods.report_date
+
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            log_path=self.db_path.parent / "test.log",
+            start_date=target,
+            end_date=target,
+            history_days=28,
+            alert_mad_multiplier=5,
+            telegram_token="test",
+            telegram_chat_id="test",
+        )
+
+        alert = AlertResult(
+            self.periods.target, "revenue_drop", None,
+            10000, 30000, 0, 30000, 28, "anomaly"
+        )
+
+        with (
+            patch("sys.argv", ["prime", "replay"]),
+            patch("prime.cli.load_settings", return_value=settings),
+            patch("prime.cli.setup_logging"),
+            patch("prime.cli.get_engine"),
+            patch("prime.pipeline.prepare_report", return_value=self.result),
+            patch("prime.pipeline.detect_anomalies", return_value=[alert]),
+            patch("builtins.print"),
+            patch(
+                "prime.cli.send_message",
+                side_effect=[TelegramError("Тестовая ошибка"), 101, 102],
+            ) as sender,
+        ):
+            self.assertEqual(main(), 0)
+            self.assertEqual(read_last_replay_date(self.db_path), target)
+            self.assertEqual(len(read_pending_notifications(self.db_path)), 2)
+
+            # Следующий запуск отправляет оставшиеся уведомления.
+            self.assertEqual(main(), 0)
+            self.assertEqual(read_pending_notifications(self.db_path), [])
+
+            # Подтверждённые сообщения повторно не отправляются.
+            self.assertEqual(main(), 0)
+            self.assertEqual(sender.call_count, 3)
+
+
+    def test_console_and_backfill_without_delivery(self):
+        target = self.periods.report_date
+
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            log_path=self.db_path.parent / "test.log",
+            start_date=target,
+            end_date=target,
+            history_days=28,
+            alert_mad_multiplier=5,
+        )
+
+        pending = Notification("test:pending", target, "Тест")
+
+        save_report_results(
+            self.db_path,
+            self.result,
+            notifications=[pending],
+        )
+
+        with (
+            patch("prime.cli.load_settings", return_value=settings),
+            patch("prime.cli.setup_logging"),
+            patch("prime.cli.get_engine"),
+            patch("prime.pipeline.prepare_report", return_value=self.result),
+            patch("prime.pipeline.detect_anomalies", return_value=[]),
+            patch("prime.cli.send_message") as sender,
+            patch("builtins.print") as output,
+        ):
+            with patch("sys.argv", [
+                "prime", "report", "--date", str(target), "--console"
+            ]):
+                self.assertEqual(main(), 0)
+                output.assert_called()
+
+            with patch("sys.argv", [
+                "prime", "backfill",
+                "--start", str(target),
+                "--end", str(target),
+            ]):
+                self.assertEqual(main(), 0)
+
+            sender.assert_not_called()
+
+        self.assertEqual(
+            read_pending_notifications(self.db_path),
+            [pending],
+        )
+        self.assertIsNone(read_last_replay_date(self.db_path))
+
 
 if __name__ == "__main__":
     unittest.main()
