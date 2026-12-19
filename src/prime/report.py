@@ -13,11 +13,16 @@ if TYPE_CHECKING:
     from prime.alerts import AlertResult
     from prime.pipeline import ReportData
 
-LABELS = dict(zip(METRICS, (
-    'Выручка', 'Успешные платежи', 'Средний платёж',
-    'Доля неуспешных платежей', 'Активные подписки',
-    'Новые подписки', 'Отмены подписок', 'Возвраты платежей',
-)))
+LABELS = {
+    'revenue': 'Выручка',
+    'successful_payments': 'Успешные платежи',
+    'avg_payment': 'Средний платёж',
+    'failed_payment_rate': 'Доля неуспешных платежей',
+    'active_subscriptions': 'Активные подписки',
+    'new_subscriptions': 'Новые подписки',
+    'cancelled_subscriptions': 'Отмены подписок',
+    'refunded_payments': 'Возвраты платежей',
+}
 RULES = {
     'revenue_drop': ('Падение выручки', 'revenue', 'число платежей, активные подписки и средний платёж'),
     'failed_payment_rate_rise': ('Рост доли неуспешных платежей', 'failed_payment_rate', 'причины отказов и работу платёжного сервиса'),
@@ -86,7 +91,13 @@ def format_report(data: ReportData) -> str:
     p = data.periods
     daily = _day_rows(data.daily_metrics, p.target).iloc[0]
     old, new = data.previous_week.iloc[0], data.current_week.iloc[0]
-    lines = [f'ПРАЙМ | Отчёт за {p.target:%d.%m.%Y}', '', 'Дневные показатели']
+    lines = [
+    'PRIME | Ежедневный отчёт',
+    f'Дата отчёта: {p.report_date:%d.%m.%Y}',
+    f'Анализируемый день: {p.target:%d.%m.%Y}',
+    '',
+    'Дневные показатели',
+]
     lines.extend(f'{LABELS[m]}: {_metric(daily, m)}' for m in METRICS)
     lines.extend(['', f'Неделя {p.current_start:%d.%m}–{p.target:%d.%m.%Y}',
                   f'Сравнение с {p.previous_start:%d.%m}–{p.current_start - timedelta(days=1):%d.%m.%Y}'])

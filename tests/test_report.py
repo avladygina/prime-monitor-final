@@ -27,6 +27,8 @@ class ReportTests(unittest.TestCase):
 
     def test_report(self):
         text = format_report(self.data)
+        self.assertIn('Дата отчёта: 24.08.2026', text)
+        self.assertIn('Анализируемый день: 23.08.2026', text)
         for value in ('23.08.2026', 'Выручка: 100,00 ₽', '+1,00 п.п.', 'Текущая ошибка', 'web: 100', 'Курс недоступен', 'Итого: +7,00 ₽'):
             self.assertIn(value, text)
         self.assertNotIn('СТАРАЯ ОШИБКА', text)
