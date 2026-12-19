@@ -86,7 +86,7 @@ class TestAlerts(unittest.TestCase):
             "not_evaluated",
         )
 
-    def test_zero_mad_is_preliminary_median_threshold(self):
+    def test_zero_mad_is_median_threshold(self):
         self.metrics.loc[0, "cancelled_subscriptions"] = 11
         self.channels.loc[0, "cancelled_subscriptions"] = 6
         result = self.detect()["cancellations_rise", None]

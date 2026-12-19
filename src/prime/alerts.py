@@ -56,7 +56,7 @@ def _evaluate(day, rule_id, channel, value, history, lower, multiplier, min_hist
     if count < min_history:
         reason = "insufficient_history"
     else:
-        # Предварительная политика: при MAD=0 граница равна медиане.
+        # При MAD=0 граница равна медиане.
         spread = multiplier * 1.4826 * mad
         threshold = center - spread if lower else center + spread
     if value is None:
@@ -81,8 +81,8 @@ def detect_anomalies(
 ) -> list[AlertResult]:
     """Проверить день по предыдущим календарным дням; без записи состояния.
 
-    tracked_channels — каналы открытых инцидентов, включая исчезнувшие из окна.
-    Настройки MAD предварительные до проверки на реальной истории.
+tracked_channels — каналы открытых инцидентов, включая исчезнувшие из окна.
+Параметры по умолчанию выбраны по результатам исследования в notebooks/alerts.ipynb.
     """
     if not 1 <= min_history <= history_days or not isfinite(mad_multiplier) or mad_multiplier <= 0:
         raise ValueError("Некорректные настройки исторического порога")
