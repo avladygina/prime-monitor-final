@@ -1,9 +1,15 @@
 """Общая последовательность работы системы мониторинга ПРАЙМ."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
-from prime.store import save_report_results
+from prime.store import save_report_results, read_open_incidents
+from prime.alerts import (
+    AlertResult,
+    Incident,
+    detect_anomalies,
+    update_incidents,
+)
 
 import pandas as pd
 from sqlalchemy import Engine
@@ -70,6 +76,8 @@ class ReportData:
     usd_rate_date: date | None
     revenue_usd: Decimal | None
     external_message: str | None
+    alert_results: list[AlertResult] = field(default_factory=list)
+    new_incidents: list[Incident] = field(default_factory=list)
 
 
 def prepare_report(
@@ -239,10 +247,40 @@ def run_report(
 
     result = prepare_report(engine, settings, report_date)
 
+    open_incidents = (
+        read_open_incidents(settings.sqlite_path)
+        if advance_replay else []
+    )
+
+    tracked_channels = tuple(sorted({
+        incident.channel
+        for incident in open_incidents
+        if incident.channel is not None
+    }))
+
+    result.alert_results = detect_anomalies(
+        day=result.periods.target,
+        daily_metrics=result.daily_metrics,
+        daily_cancellations_by_channel=result.cancellations,
+        history_days=settings.history_days,
+        mad_multiplier=settings.alert_mad_multiplier,
+        tracked_channels=tracked_channels,
+    )
+
+    incident_changes = []
+
+    if advance_replay:
+        incident_changes, result.new_incidents = update_incidents(
+            result.alert_results,
+            open_incidents,
+        )
+
     save_report_results(
         settings.sqlite_path,
         result,
         advance_replay=advance_replay,
+        alert_results=result.alert_results,
+        incident_changes=incident_changes,
     )
 
     return result
