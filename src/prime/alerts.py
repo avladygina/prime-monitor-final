@@ -75,7 +75,7 @@ def detect_anomalies(
     daily_metrics: pd.DataFrame,
     daily_cancellations_by_channel: pd.DataFrame,
     history_days: int = 28,
-    mad_multiplier: float = 4,
+    mad_multiplier: float = 5,
     min_history: int = 14,
     tracked_channels: tuple[str, ...] = (),
 ) -> list[AlertResult]:

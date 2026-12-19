@@ -117,7 +117,7 @@ class TestAlerts(unittest.TestCase):
         self.metrics.loc[1:14, "revenue"] = 900
         self.metrics.loc[15:28, "revenue"] = 1100
         r = self.detect()["revenue_drop", None]
-        self.assertAlmostEqual(r.threshold, 1000 - 4 * 1.4826 * 100)
+        self.assertAlmostEqual(r.threshold, 1000 - 5 * 1.4826 * 100)
 
     def test_invalid_settings(self):
         with self.assertRaises(ValueError):

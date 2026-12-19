@@ -50,7 +50,7 @@ def load_settings() -> Settings:
         ),
         history_days=int(os.getenv("PRIME_HISTORY_DAYS", "28")),
         alert_mad_multiplier=float(
-            os.getenv("PRIME_ALERT_MAD_MULTIPLIER", "4")
+            os.getenv("PRIME_ALERT_MAD_MULTIPLIER", "5")
         ),
         telegram_token=os.getenv("TELEGRAM_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),

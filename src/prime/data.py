@@ -294,50 +294,56 @@ def load_daily_quality_stats(
     start: date,
     end: date,
 ) -> pd.DataFrame:
-    """Загрузить статистику потенциальных ошибок в данных."""
 
     if start >= end:
-        raise ValueError("Начальная дата должна быть раньше конечной")
+        raise ValueError("Начало периода должно быть раньше конца")
 
     schema = engine.dialect.identifier_preparer.quote_schema(
         settings.db_schema
     )
 
     query = text(f"""
-        WITH payment_groups AS (
+        WITH payment_stats AS (
             SELECT
                 CAST(paid_at AS date) AS day,
-                subscription_id,
-                paid_at,
-                amount,
-                status,
-                COUNT(*) AS row_count
+                COUNT(*) FILTER (
+                    WHERE status = 'success'
+                      AND (amount IS NULL OR amount <= 0)
+                ) AS nonpositive_payments
             FROM {schema}.payments
             WHERE paid_at >= :start
               AND paid_at < :end
-            GROUP BY 1, 2, 3, 4, 5
+            GROUP BY 1
         ),
-        payment_stats AS (
+
+        ordered_payments AS (
             SELECT
-                day,
-                CAST(SUM(
-                    CASE
-                        WHEN amount <= 0 THEN row_count
-                        ELSE 0
-                    END
-                ) AS bigint) AS nonpositive_payments,
-                CAST(SUM(
-                    CASE
-                        WHEN status = 'success'
-                             AND subscription_id IS NOT NULL
-                             AND amount IS NOT NULL
-                        THEN row_count - 1
-                        ELSE 0
-                    END
-                ) AS bigint) AS duplicate_success_payments
-            FROM payment_groups
-            GROUP BY day
+                paid_at,
+                LAG(paid_at) OVER (
+                    PARTITION BY subscription_id, amount
+                    ORDER BY paid_at, payment_id
+                ) AS previous_paid_at
+            FROM {schema}.payments
+            WHERE status = 'success'
+              AND subscription_id IS NOT NULL
+              AND amount IS NOT NULL
+              AND paid_at >= CAST(:start AS date)
+                  - INTERVAL '20 minutes'
+              AND paid_at < :end
         ),
+
+        duplicate_stats AS (
+            SELECT
+                CAST(paid_at AS date) AS day,
+                COUNT(*) FILTER (
+                    WHERE paid_at - previous_paid_at
+                        < INTERVAL '20 minutes'
+                ) AS duplicate_success_payments
+            FROM ordered_payments
+            WHERE paid_at >= :start
+            GROUP BY 1
+        ),
+
         session_stats AS (
             SELECT
                 CAST(started_at AS date) AS day,
@@ -349,6 +355,7 @@ def load_daily_quality_stats(
               AND started_at < :end
             GROUP BY 1
         )
+
         SELECT
             day,
             'nonpositive_payments' AS check_name,
@@ -358,10 +365,12 @@ def load_daily_quality_stats(
         UNION ALL
 
         SELECT
-            day,
+            p.day,
             'duplicate_success_payments' AS check_name,
-            duplicate_success_payments AS issue_count
-        FROM payment_stats
+            COALESCE(d.duplicate_success_payments, 0)
+                AS issue_count
+        FROM payment_stats p
+        LEFT JOIN duplicate_stats d ON p.day = d.day
 
         UNION ALL
 
@@ -384,9 +393,7 @@ def load_daily_quality_stats(
         )
 
     log.info(
-        "Загружена статистика качества за период [%s, %s): %s строк",
-        start,
-        end,
+        "Загружена статистика качества данных: %s строк",
         len(result),
     )
 
@@ -429,3 +436,46 @@ def load_and_save_data(
     )
 
     log.info("Загрузка данных успешно завершена")
+
+
+def load_period_active_subscriptions(
+    engine: Engine,
+    settings: Settings,
+    start: date,
+    end: date,
+) -> int:
+    """Количество активных подписок за период по методике С6."""
+
+    if start >= end:
+        raise ValueError(
+            "Начало периода должно быть раньше конца"
+        )
+
+    schema = engine.dialect.identifier_preparer.quote_schema(
+        settings.db_schema
+    )
+
+    query = text(f"""
+        SELECT COUNT(*)
+        FROM {schema}.subscriptions
+        WHERE started_at < :end
+          AND (
+              ended_at IS NULL
+              OR ended_at >= :start
+          )
+    """)
+
+    with engine.connect() as conn:
+        conn.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+
+        active = conn.execute(
+            query,
+            {"start": start, "end": end},
+        ).scalar_one()
+
+    log.info(
+        "Активные подписки за период [%s, %s): %s",
+        start, end, active,
+    )
+
+    return int(active)
