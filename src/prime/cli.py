@@ -3,11 +3,12 @@
 
 import argparse
 import logging
-from datetime import date
+from datetime import date, timedelta
 
-from prime.config import load_settings
+from prime.config import load_settings, get_engine
 from prime.log import setup_logging
-
+from prime.pipeline import run_report
+from prime.replay import run_replay
 
 log = logging.getLogger(__name__)
 
@@ -71,20 +72,54 @@ def main() -> int:
 
     log.info("Запуск команды: %s", args.command)
 
-    if args.command == "report":
-        log.info("Дата отчёта: %s", args.date)
+    if args.command == "backfill" and args.end > settings.end_date:
+        parser.error("Конечная дата выходит за пределы истории")
 
-    elif args.command == "replay":
-        log.info("Запрошен исторический запуск")
+    engine = None
 
-    elif args.command == "backfill":
-        log.info("Период: %s — %s", args.start, args.end)
+    try:
+        engine = get_engine(settings)
 
-    # Рабочая логика будет подключена после разработки модулей.
-    log.warning("Команда пока находится в разработке")
+        if args.command == "report":
+            log.info("Дата отчёта: %s", args.date)
+            result = run_report(engine, settings, args.date)
 
-    return 1
+        elif args.command == "replay":
+            result = run_replay(engine, settings)
 
+        else:
+            day = args.start
+
+            while day <= args.end:
+                log.info("Пересчёт отчёта за %s", day)
+                run_report(engine, settings, day)
+                day += timedelta(days=1)
+
+            log.info("Пересчёт периода завершён")
+            return 0
+
+        if result is not None:
+            log.info(
+                "Отчёт за %s сформирован",
+                result.periods.report_date,
+            )
+
+            if result.external_message:
+                log.warning("%s", result.external_message)
+
+        return 0
+
+    except Exception as error:
+        log.error(
+            "Ошибка выполнения команды %s: %s",
+            args.command,
+            type(error).__name__,
+        )
+        return 1
+
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 if __name__ == "__main__":
     raise SystemExit(main())
