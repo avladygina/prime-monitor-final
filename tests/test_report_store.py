@@ -17,7 +17,12 @@ from prime.cli import command_lock, main
 from prime.replay import run_replay, get_next_replay_date
 from prime.store import read_last_replay_date
 
-from prime.pipeline import ReportData, get_report_periods, run_report
+from prime.pipeline import (
+    ReportData,
+    get_report_periods,
+    run_report,
+    prepare_notifications,
+)
 from prime.alerts import AlertResult, Incident
 from prime.store import (
     read_open_incidents,
@@ -612,3 +617,24 @@ class TestReportStore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_long_report_notification(self):
+    long_report = "А" * 5000
+
+    with patch(
+        "prime.pipeline.format_report",
+        return_value=long_report,
+    ):
+        notifications = prepare_notifications(
+            self.result,
+            advance_replay=False,
+        )
+
+    self.assertLessEqual(
+        len(notifications[0].text),
+        4096,
+    )
+    self.assertIn(
+        "сокращена",
+        notifications[0].text,
+    )
