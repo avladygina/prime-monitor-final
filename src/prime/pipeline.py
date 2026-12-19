@@ -245,11 +245,24 @@ def prepare_notifications(
 
     report_date = result.periods.report_date
 
+    report_text = format_report(result)
+
+    if len(report_text) > 4096:
+        separator = "\n\n... Часть отчёта сокращена ...\n\n"
+        available = 4096 - len(separator)
+        half = available // 2
+
+        report_text = (
+            report_text[:half]
+            + separator
+            + report_text[-(available - half):]
+        )
+
     notifications = [
         Notification(
             key=f"report:{report_date}",
             report_date=report_date,
-            text=format_report(result),
+            text=report_text,
         )
     ]
 
