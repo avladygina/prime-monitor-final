@@ -3,6 +3,9 @@
 
 import argparse
 import logging
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
 from datetime import date, timedelta
 
 from prime.config import load_settings, get_engine
@@ -11,6 +14,33 @@ from prime.pipeline import run_report
 from prime.replay import run_replay
 
 log = logging.getLogger(__name__)
+
+
+@contextmanager
+def command_lock(db_path: Path):
+    """Не допустить одновременную обработку отчётов."""
+
+    lock_path = db_path.with_name(db_path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(lock_path, timeout=0)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode not in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                raise
+
+            yield False
+            return
+
+        try:
+            yield True
+        finally:
+            conn.rollback()
 
 
 def main() -> int:
@@ -78,36 +108,41 @@ def main() -> int:
     engine = None
 
     try:
-        engine = get_engine(settings)
+        with command_lock(settings.sqlite_path) as acquired:
+            if not acquired:
+                log.warning("Другой запуск уже выполняется")
+                return 0 if args.command == "replay" else 1
 
-        if args.command == "report":
-            log.info("Дата отчёта: %s", args.date)
-            result = run_report(engine, settings, args.date)
+            engine = get_engine(settings)
 
-        elif args.command == "replay":
-            result = run_replay(engine, settings)
+            if args.command == "report":
+                log.info("Дата отчёта: %s", args.date)
+                result = run_report(engine, settings, args.date)
 
-        else:
-            day = args.start
+            elif args.command == "replay":
+                result = run_replay(engine, settings)
 
-            while day <= args.end:
-                log.info("Пересчёт отчёта за %s", day)
-                run_report(engine, settings, day)
-                day += timedelta(days=1)
+            else:
+                day = args.start
 
-            log.info("Пересчёт периода завершён")
+                while day <= args.end:
+                    log.info("Пересчёт отчёта за %s", day)
+                    run_report(engine, settings, day)
+                    day += timedelta(days=1)
+
+                log.info("Пересчёт периода завершён")
+                return 0
+
+            if result is not None:
+                log.info(
+                    "Отчёт за %s сформирован",
+                    result.periods.report_date,
+                )
+
+                if result.external_message:
+                    log.warning("%s", result.external_message)
+
             return 0
-
-        if result is not None:
-            log.info(
-                "Отчёт за %s сформирован",
-                result.periods.report_date,
-            )
-
-            if result.external_message:
-                log.warning("%s", result.external_message)
-
-        return 0
 
     except Exception as error:
         log.error(

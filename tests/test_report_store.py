@@ -13,6 +13,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch, call
 
+from prime.cli import command_lock, main
 from prime.replay import run_replay, get_next_replay_date
 from prime.store import read_last_replay_date
 
@@ -459,6 +460,43 @@ class TestReportStore(unittest.TestCase):
 
         self.assertTrue(self.read("daily_metrics").empty)
         self.assertEqual(read_pending_notifications(self.db_path), [])
+        self.assertIsNone(read_last_replay_date(self.db_path))
+
+
+
+    def test_command_lock(self):
+        with self.assertRaises(RuntimeError):
+            with command_lock(self.db_path) as first:
+                self.assertTrue(first)
+
+                with command_lock(self.db_path) as second:
+                    self.assertFalse(second)
+
+                raise RuntimeError("Тестовая ошибка")
+
+        # После ошибки следующий запуск получает блокировку.
+        with command_lock(self.db_path) as acquired:
+            self.assertTrue(acquired)
+
+
+    def test_replay_skips_when_locked(self):
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            log_path=self.db_path.parent / "test.log",
+        )
+
+        with command_lock(self.db_path) as acquired:
+            self.assertTrue(acquired)
+
+            with (
+                patch("sys.argv", ["prime", "replay"]),
+                patch("prime.cli.load_settings", return_value=settings),
+                patch("prime.cli.setup_logging"),
+                patch("prime.cli.get_engine") as connect,
+            ):
+                self.assertEqual(main(), 0)
+                connect.assert_not_called()
+
         self.assertIsNone(read_last_replay_date(self.db_path))
 
 if __name__ == "__main__":
