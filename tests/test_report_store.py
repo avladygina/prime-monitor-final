@@ -417,7 +417,26 @@ class TestReportStore(unittest.TestCase):
         self.assertTrue(self.read("alert_incidents").empty)
         self.assertIsNone(read_last_replay_date(self.db_path))
 
+    def test_long_report_notification(self):
+        long_report = "А" * 5000
 
+        with patch(
+            "prime.pipeline.format_report",
+            return_value=long_report,
+        ):
+            notifications = prepare_notifications(
+                self.result,
+                advance_replay=False,
+            )
+
+        self.assertLessEqual(
+            len(notifications[0].text),
+            4096,
+        )
+        self.assertIn(
+            "сокращена",
+            notifications[0].text,
+        )
 
     def test_notification_delivery_state(self):
         day = self.periods.report_date
