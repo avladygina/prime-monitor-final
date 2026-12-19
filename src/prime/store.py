@@ -845,17 +845,32 @@ def read_last_replay_date(db_path: Path) -> date | None:
 def read_open_incidents(db_path: Path) -> list[Incident]:
     """Прочитать открытые инциденты для очередного запуска replay."""
 
-    frame = read_report_data(
-        db_path, "alert_incidents", date.min, date.max
-    )
+    if not db_path.exists():
+        return []
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        exists = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'alert_incidents'
+        """).fetchone()
+
+        if exists is None:
+            return []
+
+        rows = conn.execute("""
+            SELECT rule_id, channel, opened_at, last_anomaly_at
+            FROM alert_incidents
+            WHERE status = 'open'
+            ORDER BY opened_at, rule_id, channel
+        """).fetchall()
 
     return [
         Incident(
-            rule_id=row.rule_id,
-            channel=None if pd.isna(row.channel) else row.channel,
-            opened_at=row.opened_at,
-            last_anomaly_at=row.last_anomaly_at,
+            rule_id=rule_id,
+            channel=channel if rule_id == CHANNEL_RULE else None,
+            opened_at=date.fromisoformat(opened_at),
+            last_anomaly_at=date.fromisoformat(last_anomaly_at),
         )
-        for row in frame.itertuples(index=False)
-        if row.status == "open"
+        for rule_id, channel, opened_at, last_anomaly_at in rows
     ]

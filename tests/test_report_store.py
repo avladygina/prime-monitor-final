@@ -259,7 +259,7 @@ class TestReportStore(unittest.TestCase):
         settings = SimpleNamespace(
             sqlite_path=self.db_path,
             start_date=first_date,
-            end_date=first_date + timedelta(days=2),
+            end_date=first_date + timedelta(days=3),
             history_days=28,
             alert_mad_multiplier=5,
         )
@@ -280,6 +280,7 @@ class TestReportStore(unittest.TestCase):
                     if day in (
                         first_target,
                         first_target + timedelta(days=1),
+                        first_target + timedelta(days=3),
                     )
                     else Decimal("30000.50"),
                 }
@@ -348,9 +349,24 @@ class TestReportStore(unittest.TestCase):
             self.assertEqual(third.new_incidents, [])
             self.assertEqual(read_open_incidents(self.db_path), [])
 
-        incidents = self.read("alert_incidents")
-        self.assertEqual(len(incidents), 1)
+            # Новая аномалия после закрытия открывает новый инцидент.
+            fourth = run_replay(engine, settings)
+            self.assertEqual(len(fourth.new_incidents), 1)
+            self.assertEqual(
+                fourth.new_incidents[0].opened_at,
+                first_target + timedelta(days=3),
+            )
+
+        incidents = read_report_data(
+            self.db_path,
+            "alert_incidents",
+            first_target,
+            first_target + timedelta(days=4),
+        )
+
+        self.assertEqual(len(incidents), 2)
         self.assertEqual(incidents.iloc[0]["status"], "closed")
+        self.assertEqual(incidents.iloc[1]["status"], "open")
 
 
     def test_alert_state_rollback(self):
