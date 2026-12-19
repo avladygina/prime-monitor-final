@@ -852,7 +852,7 @@ def read_open_incidents(db_path: Path) -> list[Incident]:
     return [
         Incident(
             rule_id=row.rule_id,
-            channel=row.channel,
+            channel=None if pd.isna(row.channel) else row.channel,
             opened_at=row.opened_at,
             last_anomaly_at=row.last_anomaly_at,
         )

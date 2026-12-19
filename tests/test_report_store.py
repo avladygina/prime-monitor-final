@@ -15,7 +15,9 @@ from unittest.mock import patch, call
 from prime.replay import run_replay, get_next_replay_date
 from prime.store import read_last_replay_date
 
-from prime.pipeline import ReportData, get_report_periods
+from prime.pipeline import ReportData, get_report_periods, run_report
+from prime.alerts import AlertResult, Incident
+from prime.store import read_open_incidents
 from prime.store import save_report_results, read_report_data
 
 
@@ -82,7 +84,11 @@ class TestReportStore(unittest.TestCase):
                 "threshold": 1,
                 "message": "Данные присутствуют",
             }]),
-            cancellations=pd.DataFrame(),
+            cancellations=pd.DataFrame([{
+                "day": self.periods.target,
+                "acquisition_channel": "organic",
+                "cancelled_subscriptions": 10,
+            }]),
             usd_rate=Decimal("73.2644"),
             usd_rate_date=self.periods.target,
             revenue_usd=Decimal("409.48"),
@@ -164,6 +170,8 @@ class TestReportStore(unittest.TestCase):
             sqlite_path=self.db_path,
             start_date=target,
             end_date=target,
+            history_days=28,
+            alert_mad_multiplier=5,
         )
 
         engine = object()
@@ -241,6 +249,133 @@ class TestReportStore(unittest.TestCase):
             get_next_replay_date(settings),
             target + timedelta(days=1),
         )
+
+
+
+    def test_alert_incident_lifecycle(self):
+        first_date = self.periods.report_date
+        first_target = self.periods.target
+
+        settings = SimpleNamespace(
+            sqlite_path=self.db_path,
+            start_date=first_date,
+            end_date=first_date + timedelta(days=2),
+            history_days=28,
+            alert_mad_multiplier=5,
+        )
+
+        def prepare(engine, settings, report_date):
+            periods = get_report_periods(report_date)
+            values = self.result.daily_metrics.iloc[0].to_dict()
+            days = [
+                periods.history_start + timedelta(days=i)
+                for i in range(29)
+            ]
+
+            daily = pd.DataFrame([
+                {
+                    **values,
+                    "day": day,
+                    "revenue": Decimal("10000")
+                    if day in (
+                        first_target,
+                        first_target + timedelta(days=1),
+                    )
+                    else Decimal("30000.50"),
+                }
+                for day in days
+            ])
+
+            cancellations = pd.DataFrame([
+                {
+                    "day": day,
+                    "acquisition_channel": "organic",
+                    "cancelled_subscriptions": 10,
+                }
+                for day in days
+            ])
+
+            return replace(
+                self.result,
+                periods=periods,
+                daily_metrics=daily,
+                cancellations=cancellations,
+                quality_results=self.result.quality_results.assign(
+                    day=periods.target
+                ),
+            )
+
+        engine = object()
+
+        with patch("prime.pipeline.prepare_report", side_effect=prepare):
+            # Повторный ручной отчёт не создаёт дубликаты.
+            manual = run_report(engine, settings, first_date)
+            run_report(engine, settings, first_date)
+
+            self.assertEqual(
+                len(self.read("alert_results")),
+                len(manual.alert_results),
+            )
+            self.assertEqual(read_open_incidents(self.db_path), [])
+            self.assertIsNone(read_last_replay_date(self.db_path))
+
+            # Первый день аномалии открывает инцидент.
+            first = run_replay(engine, settings)
+            self.assertEqual(len(first.new_incidents), 1)
+            self.assertEqual(
+                first.new_incidents[0].rule_id, "revenue_drop"
+            )
+
+            # Продолжение аномалии не открывает новый инцидент.
+            second = run_replay(engine, settings)
+            self.assertEqual(second.new_incidents, [])
+
+            active = read_open_incidents(self.db_path)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(
+                active[0].last_anomaly_at,
+                first_target + timedelta(days=1),
+            )
+
+            # Исторический пересчёт не меняет открытый инцидент.
+            run_report(engine, settings, first_date)
+            self.assertEqual(
+                read_open_incidents(self.db_path), active
+            )
+
+            # Возвращение к норме закрывает инцидент.
+            third = run_replay(engine, settings)
+            self.assertEqual(third.new_incidents, [])
+            self.assertEqual(read_open_incidents(self.db_path), [])
+
+        incidents = self.read("alert_incidents")
+        self.assertEqual(len(incidents), 1)
+        self.assertEqual(incidents.iloc[0]["status"], "closed")
+
+
+    def test_alert_state_rollback(self):
+        day = self.periods.target
+
+        alert = AlertResult(
+            day, "revenue_drop", None,
+            10000, 30000, 0, 30000, 28, "anomaly"
+        )
+
+        incident = Incident("revenue_drop", None, day, day)
+
+        with self.assertRaises(ValueError):
+            save_report_results(
+                self.db_path,
+                self.result,
+                advance_replay=True,
+                alert_results=[alert],
+                incident_changes=[incident, incident],
+            )
+
+        self.assertTrue(self.read("daily_metrics").empty)
+        self.assertTrue(self.read("alert_results").empty)
+        self.assertTrue(self.read("alert_incidents").empty)
+        self.assertIsNone(read_last_replay_date(self.db_path))
 
 if __name__ == "__main__":
     unittest.main()
